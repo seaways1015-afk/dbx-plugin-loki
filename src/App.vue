@@ -56,6 +56,7 @@ const liveFailures = ref(0);
 let liveTimer: ReturnType<typeof setTimeout> | undefined;
 let liveCursor: LiveCursor | undefined;
 let runToken = 0;
+let labelsToken = 0;
 
 const labelBrowser = ref<InstanceType<typeof LabelBrowser>>();
 const logList = ref<InstanceType<typeof LogList>>();
@@ -100,17 +101,20 @@ async function persist() {
 }
 
 async function loadLabels() {
-  if (!connectionId.value) return;
+  const connection = connectionId.value;
+  if (!connection) return;
+  const token = ++labelsToken;
   labelsLoading.value = true;
   labelsError.value = '';
   try {
-    const response = await call<{ labels: string[] }>(connectionId.value, 'loki/labels', windowForm());
-    labels.value = response.labels;
+    const response = await call<{ labels: string[] | null }>(connection, 'loki/labels', windowForm());
+    if (token !== labelsToken) return;
+    labels.value = response.labels ?? [];
     labelBrowser.value?.reset();
   } catch (err) {
-    labelsError.value = errorMessage(err);
+    if (token === labelsToken) labelsError.value = errorMessage(err);
   } finally {
-    labelsLoading.value = false;
+    if (token === labelsToken) labelsLoading.value = false;
   }
 }
 
@@ -128,11 +132,13 @@ function metricStep(range: { startMs: number; endMs: number }): number {
 
 async function run() {
   const q = query.value.trim();
-  if (!q || !connectionId.value) return;
+  const connection = connectionId.value;
+  if (!q || !connection) return;
   stopLive();
   const token = ++runToken;
   const range = currentWindow();
   loading.value = true;
+  histogram.value = null;
   error.value = '';
   notice.value = '';
   showHistory.value = false;
@@ -142,18 +148,21 @@ async function run() {
     const metric = isMetricQuery(q);
     const form: QueryForm = { ...windowForm(range), query: q, limit: settings.value.limit, direction: settings.value.direction };
     if (metric) form.step = metricStep(range);
-    const [queryResult, volume] = await Promise.all([
-      call<QueryResult>(connectionId.value, 'loki/query_range', form),
-      metric ? Promise.resolve(null) : call<HistogramResult>(connectionId.value, 'loki/histogram', { ...windowForm(range), query: q }).catch(() => null),
-    ]);
+    const queryResult = await call<QueryResult>(connection, 'loki/query_range', form);
     if (token !== runToken) return;
     result.value = queryResult;
     entries.value = queryResult.entries ?? [];
-    histogram.value = queryResult.resultType === 'streams' ? volume : null;
-    limitHit.value = queryResult.resultType === 'streams' && queryResult.stats.entries >= settings.value.limit;
+    limitHit.value = queryResult.resultType === 'streams' && queryResult.stats.entries >= (form.limit ?? 0);
     resultWindow.value = range;
     ranQuery.value = q;
     logList.value?.resetPaging();
+    if (queryResult.resultType === 'streams') {
+      void call<HistogramResult>(connection, 'loki/histogram', { ...windowForm(range), query: q })
+        .then(volume => {
+          if (token === runToken && !live.value) histogram.value = volume;
+        })
+        .catch(() => { /* The logs remain available when volume is unavailable. */ });
+    }
   } catch (err) {
     if (token !== runToken) return;
     // Do not leave the previous query's lines and histogram under the error.
@@ -177,6 +186,8 @@ function newestTimestamp(list: LogEntry[]): string {
 function startLive() {
   const q = query.value.trim();
   if (!q || isMetricQuery(q) || !connectionId.value) return;
+  ++runToken;
+  loading.value = false;
   if (ranQuery.value !== q || isMetric.value) {
     result.value = { resultType: 'streams', entries: [], truncated: false, stats: { streams: 0, entries: 0, bytesProcessed: 0, execTimeSeconds: 0 } };
     entries.value = [];
@@ -318,6 +329,29 @@ function onEnv() {
 }
 
 let offContext: (() => void) | undefined;
+let disposed = false;
+
+function changeConnection(next: string) {
+  if (next === connectionId.value) return;
+  ++runToken;
+  ++labelsToken;
+  stopLive();
+  connectionId.value = next;
+  labels.value = [];
+  labelsLoading.value = false;
+  labelsError.value = '';
+  labelsOpen.value = false;
+  result.value = null;
+  entries.value = [];
+  histogram.value = null;
+  resultWindow.value = { startMs: 0, endMs: 0 };
+  limitHit.value = false;
+  loading.value = false;
+  error.value = '';
+  notice.value = '';
+  ranQuery.value = '';
+  void loadLabels();
+}
 
 onMounted(async () => {
   applyTheme();
@@ -332,32 +366,31 @@ onMounted(async () => {
     bridgeError.value = errorMessage(err);
     return;
   }
+  if (disposed) return;
   onEnv();
   const [savedSettings, savedHistory, savedQuery] = await Promise.all([
     loadState<Partial<Settings>>('settings'),
     loadState<string[]>('history'),
     loadState<string>('lastQuery'),
   ]);
+  if (disposed) return;
   if (savedSettings) settings.value = { ...settings.value, ...savedSettings, range: savedSettings.range === 'custom' ? '1h' : savedSettings.range ?? '1h' };
   if (savedHistory) history.value = savedHistory;
   if (savedQuery) query.value = savedQuery;
   connectionId.value = window.dbxPlugin.context?.connectionId ?? '';
-  offContext = window.dbxPlugin.onContext(context => {
-    const next = context.connectionId ?? '';
-    if (next && next !== connectionId.value) {
-      connectionId.value = next;
-      stopLive();
-      void loadLabels();
-    }
-  });
+  offContext = window.dbxPlugin.onContext(context => changeConnection(context.connectionId ?? ''));
   if (connectionId.value) {
-    await loadLabels();
+    void loadLabels();
     if (query.value) void run();
   }
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  ++runToken;
+  ++labelsToken;
   stopLive();
+  if (noticeTimer) clearTimeout(noticeTimer);
   offContext?.();
   window.removeEventListener('dbx-plugin-env', onEnv);
 });
@@ -370,7 +403,7 @@ onBeforeUnmount(() => {
       <h2>{{ t.notConnectedTitle }}</h2>
       <p>{{ bridgeError || t.notConnectedBody }}</p>
     </div>
-    <div v-else class="layout" :class="{ 'labels-open': labelsOpen }">
+    <div v-else :key="connectionId" class="layout" :class="{ 'labels-open': labelsOpen }">
       <div v-if="labelsOpen" class="labels-backdrop" @click="labelsOpen = false" />
       <LabelBrowser
         ref="labelBrowser"
