@@ -89,6 +89,17 @@ type histogramResult struct {
 	Total   float64       `json:"total"`
 }
 
+type labelsResult struct {
+	Labels    []string `json:"labels"`
+	Truncated bool     `json:"truncated"`
+}
+
+type labelValuesResult struct {
+	Label     string   `json:"label"`
+	Values    []string `json:"values"`
+	Truncated bool     `json:"truncated"`
+}
+
 func validateQuery(query string) (string, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -210,7 +221,7 @@ func (s *session) ping(now time.Time) (string, error) {
 	return "", nil
 }
 
-func (s *session) labels(form queryForm, now time.Time) ([]string, error) {
+func (s *session) labels(form queryForm, now time.Time) (*labelsResult, error) {
 	window, err := resolveRange(form, now)
 	if err != nil {
 		return nil, err
@@ -227,10 +238,18 @@ func (s *session) labels(form queryForm, now time.Time) ([]string, error) {
 		return nil, err
 	}
 	sort.Strings(names)
-	return names, nil
+	result := &labelsResult{Labels: []string{}}
+	base, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	kept, err := fitJSONArray(names, maxResultBytes-len(base))
+	result.Labels = append(result.Labels, names[:kept]...)
+	result.Truncated = kept < len(names)
+	return result, err
 }
 
-func (s *session) labelValues(form queryForm, now time.Time) (map[string]any, error) {
+func (s *session) labelValues(form queryForm, now time.Time) (*labelValuesResult, error) {
 	if !labelNamePattern.MatchString(form.Label) {
 		return nil, errors.New("invalid label name")
 	}
@@ -250,11 +269,15 @@ func (s *session) labelValues(form queryForm, now time.Time) (map[string]any, er
 		return nil, err
 	}
 	sort.Strings(items)
-	truncated := false
-	if len(items) > maxLabelValues {
-		items, truncated = items[:maxLabelValues], true
+	result := &labelValuesResult{Label: form.Label, Values: []string{}}
+	base, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
 	}
-	return map[string]any{"label": form.Label, "values": items, "truncated": truncated}, nil
+	kept, err := fitJSONArray(items[:min(len(items), maxLabelValues)], maxResultBytes-len(base))
+	result.Values = append(result.Values, items[:kept]...)
+	result.Truncated = kept < len(items)
+	return result, err
 }
 
 type rawQueryData struct {
@@ -304,7 +327,7 @@ func (s *session) queryRange(form queryForm, now time.Time) (*logsResult, error)
 	if err := s.getData("/loki/api/v1/query_range", values, &data); err != nil {
 		return nil, err
 	}
-	return normalizeQueryData(data, direction)
+	return boundedQueryData(data, direction)
 }
 
 // queryInstant runs /query for metric queries evaluated at a single instant.
@@ -325,7 +348,34 @@ func (s *session) queryInstant(form queryForm, now time.Time) (*logsResult, erro
 	if err := s.getData("/loki/api/v1/query", values, &data); err != nil {
 		return nil, err
 	}
-	return normalizeQueryData(data, "backward")
+	return boundedQueryData(data, "backward")
+}
+
+func boundedQueryData(data rawQueryData, direction string) (*logsResult, error) {
+	result, err := normalizeQueryData(data, direction)
+	if err != nil {
+		return nil, err
+	}
+	base := *result
+	base.Entries = nil
+	base.Series = nil
+	encoded, err := json.Marshal(base)
+	if err != nil {
+		return nil, err
+	}
+	switch result.ResultType {
+	case "streams":
+		kept, err := fitJSONArray(result.Entries, maxResultBytes-len(encoded)-len(`,"entries":[]`))
+		result.Truncated = result.Truncated || kept < len(result.Entries)
+		result.Entries = result.Entries[:kept]
+		return result, err
+	case "matrix", "vector":
+		kept, err := fitJSONArray(result.Series, maxResultBytes-len(encoded)-len(`,"series":[]`))
+		result.Truncated = result.Truncated || kept < len(result.Series)
+		result.Series = result.Series[:kept]
+		return result, err
+	}
+	return result, nil
 }
 
 func normalizeQueryData(data rawQueryData, direction string) (*logsResult, error) {
@@ -360,7 +410,6 @@ func normalizeQueryData(data rawQueryData, direction string) (*logsResult, error
 		}
 		sortEntries(result.Entries, direction)
 		result.Stats.Entries = len(result.Entries)
-		result.Entries, result.Truncated = capEntries(result.Entries)
 	case "matrix", "vector":
 		var series []struct {
 			Metric map[string]string   `json:"metric"`
@@ -432,22 +481,6 @@ func sortEntries(entries []logEntry, direction string) {
 		}
 		return less(entries[j].Timestamp, entries[i].Timestamp)
 	})
-}
-
-// capEntries keeps the encoded result below maxResultBytes so that it fits
-// into a single sidecar response message.
-func capEntries(entries []logEntry) ([]logEntry, bool) {
-	total := 0
-	for index, entry := range entries {
-		total += len(entry.Line) + len(entry.Timestamp) + 64
-		for key, value := range entry.Labels {
-			total += len(key) + len(value) + 6
-		}
-		if total > maxResultBytes {
-			return entries[:index], true
-		}
-	}
-	return entries, false
 }
 
 func truncateUTF8(value string, limit int) string {

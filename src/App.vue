@@ -39,6 +39,7 @@ const labels = ref<string[]>([]);
 const labelsOpen = ref(false);
 const labelsLoading = ref(false);
 const labelsError = ref('');
+const labelsTruncated = ref(false);
 
 const result = shallowRef<QueryResult | null>(null);
 const entries = shallowRef<LogEntry[]>([]);
@@ -103,9 +104,11 @@ async function loadLabels() {
   if (!connectionId.value) return;
   labelsLoading.value = true;
   labelsError.value = '';
+  labelsTruncated.value = false;
   try {
-    const response = await call<{ labels: string[] }>(connectionId.value, 'loki/labels', windowForm());
+    const response = await call<{ labels: string[]; truncated?: boolean }>(connectionId.value, 'loki/labels', windowForm());
     labels.value = response.labels;
+    labelsTruncated.value = response.truncated ?? false;
     labelBrowser.value?.reset();
   } catch (err) {
     labelsError.value = errorMessage(err);
@@ -198,6 +201,9 @@ async function poll() {
   try {
     const response = await call<QueryResult>(connectionId.value, 'loki/tail', { query: ranQuery.value, start: cursor.start }, 30_000);
     if (!live.value || cursor !== liveCursor) return;
+    if (response.truncated && result.value && !result.value.truncated) {
+      result.value = { ...result.value, truncated: true };
+    }
     const fresh = cursor.accept(response.entries ?? []);
     if (fresh.length) {
       // Late lines can be older than lines already shown, so re-sort instead of prepending.
@@ -378,6 +384,7 @@ onBeforeUnmount(() => {
         :labels="labels"
         :loading="labelsLoading"
         :error="labelsError"
+        :truncated="labelsTruncated"
         :t="t"
         :load-values="loadLabelValues"
         @pick="pickLabel"
