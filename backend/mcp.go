@@ -93,11 +93,11 @@ func (p *plugin) runTool(input request) (string, error) {
 
 	switch input.Tool {
 	case "loki_labels":
-		names, err := s.labels(form, now)
+		result, err := s.labels(form, now)
 		if err != nil {
 			return "", err
 		}
-		return toJSON(map[string]any{"labels": names})
+		return toJSON(result)
 	case "loki_label_values":
 		result, err := s.labelValues(form, now)
 		if err != nil {
