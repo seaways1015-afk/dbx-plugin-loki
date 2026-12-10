@@ -6,6 +6,7 @@ const props = defineProps<{
   labels: string[];
   loading: boolean;
   error: string;
+  truncated: boolean;
   t: Messages;
   loadValues: (label: string) => Promise<{ values: string[]; truncated: boolean }>;
 }>();
@@ -61,6 +62,7 @@ defineExpose({ reset });
         <button class="link" type="button" @click="emit('retry')">{{ t.retry }}</button>
       </div>
       <div v-else-if="!labels.length" class="hint">{{ t.noLabels }}</div>
+      <div v-if="truncated" class="hint">{{ t.labelsTruncated }}</div>
       <div v-for="label in visible" :key="label" class="label">
         <button class="label-name" type="button" :aria-expanded="!!expanded[label]" @click="toggle(label)">
           <span class="chevron" :class="{ open: expanded[label] }">›</span>

@@ -254,14 +254,14 @@ func TestLabelsAndValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := raw.(map[string]any)["labels"].([]string); strings.Join(got, ",") != "app,namespace" {
+	if got := raw.(*labelsResult).Labels; strings.Join(got, ",") != "app,namespace" {
 		t.Fatalf("labels = %v", got)
 	}
 	raw, err = p.handle("loki/label_values", request{ConnectionID: "c1", Form: queryForm{Label: "app"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := raw.(map[string]any)["values"].([]string); strings.Join(got, ",") != "api,web" {
+	if got := raw.(*labelValuesResult).Values; strings.Join(got, ",") != "api,web" {
 		t.Fatalf("values = %v", got)
 	}
 	if _, err := p.handle("loki/label_values", request{ConnectionID: "c1", Form: queryForm{Label: "bad/label"}}); err == nil {

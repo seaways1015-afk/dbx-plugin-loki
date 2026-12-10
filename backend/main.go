@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -48,9 +49,9 @@ func (p *plugin) Handle(_ sdk.RequestContext, method string, raw json.RawMessage
 	}
 	switch method {
 	case "mcp/tools":
-		return mcpTools(), nil
+		return encodeResult(mcpTools())
 	case "mcp/call":
-		return p.mcpCall(input), nil
+		return encodeResult(p.mcpCall(input))
 	}
 	result, err := p.handle(method, input)
 	if err != nil {
@@ -58,9 +59,22 @@ func (p *plugin) Handle(_ sdk.RequestContext, method string, raw json.RawMessage
 		if errors.As(err, &unknown) {
 			return nil, sdk.MethodNotFound(method)
 		}
-		return nil, sdk.NewError(-32000, err.Error())
+		return nil, sdk.NewError(-32000, truncateUTF8(err.Error(), errorBodyLimit))
 	}
-	return result, nil
+	return encodeResult(result)
+}
+
+// Bound the actual payload before the SDK adds its JSON-RPC envelope. This
+// also covers MCP's nested JSON text, build info, and other non-list results.
+func encodeResult(result any) (json.RawMessage, *sdk.PluginError) {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return nil, sdk.NewError(-32603, "Could not encode Loki response")
+	}
+	if len(encoded) > maxResultBytes {
+		return nil, sdk.NewError(-32000, fmt.Sprintf("Loki result exceeds %d MiB; narrow the time range or lower the result limit", maxResultBytes>>20))
+	}
+	return encoded, nil
 }
 
 type unknownMethodError struct{}
@@ -151,11 +165,7 @@ var operations = map[string]operation{
 		return map[string]any{"name": s.name, "baseUrl": s.base, "tenant": s.tenant, "build": info}, nil
 	},
 	"loki/labels": func(s *session, form queryForm, now time.Time) (any, error) {
-		names, err := s.labels(form, now)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"labels": names}, nil
+		return s.labels(form, now)
 	},
 	"loki/label_values": func(s *session, form queryForm, now time.Time) (any, error) {
 		return s.labelValues(form, now)
