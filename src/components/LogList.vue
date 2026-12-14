@@ -2,7 +2,10 @@
 import { computed, ref } from 'vue';
 import type { LogEntry } from '../bridge';
 import type { Messages } from '../i18n';
-import { detectLevel, entryKey, formatTimestamp, highlightSegments, varyingLabels } from '../logql';
+import { describeLog, filterLogs, type FieldFilter } from '../logFields';
+import { formatTimestamp, highlightSegments, varyingLabels } from '../logql';
+import Icon from './Icon.vue';
+import LogDetails from './LogDetails.vue';
 
 const props = defineProps<{
   entries: LogEntry[];
@@ -10,136 +13,170 @@ const props = defineProps<{
   wrap: boolean;
   showLabels: boolean;
   utc: boolean;
+  summary: boolean;
+  followEnd: boolean;
   t: Messages;
 }>();
-const emit = defineEmits<{ filter: [label: string, value: string, operator: '=' | '!=']; copy: [text: string] }>();
+const emit = defineEmits<{
+  filter: [label: string, value: string, operator: '=' | '!='];
+  copy: [text: string];
+  pause: [];
+}>();
 
-// Rendering thousands of rows is fine with content-visibility, but cap the
-// DOM anyway and let the user page in more.
-const pageSize = 1000;
+const pageSize = 300;
 const shown = ref(pageSize);
-const expanded = ref<Set<string>>(new Set());
+const local = ref<FieldFilter | null>(null);
+const filtered = computed(() => filterLogs(props.entries, local.value));
+const page = computed(() => props.followEnd ? filtered.value.slice(-shown.value) : filtered.value.slice(0, shown.value));
+const remaining = computed(() => filtered.value.length - page.value.length);
+const moreLabel = computed(() => props.t.older + '  +' + Math.min(pageSize, remaining.value) + ' / ' + remaining.value);
 
-// Keys must not depend on the row position: live tail inserts lines above
-// existing ones, and an expanded row has to stay expanded.
-const varying = computed(() => varyingLabels(props.entries));
-const rows = computed(() => {
-  const seen = new Map<string, number>();
-  return props.entries.slice(0, shown.value).map(entry => {
-    const base = entryKey(entry);
-    const n = seen.get(base) ?? 0;
-    seen.set(base, n + 1);
-    return { entry, key: n ? `${base}#${n}` : base, ...describe(entry) };
-  });
-});
-
-function describe(entry: LogEntry) {
-  return {
-    level: detectLevel(entry.labels, entry.line),
-    time: formatTimestamp(entry.ts, props.utc),
-    chips: varying.value.filter(key => key in entry.labels).map(key => [key, entry.labels[key]] as const),
-    segments: highlightSegments(entry.line, props.terms),
-  };
+// Entry objects survive a tail merge. Keep row state keyed by object, even
+// for two identical log lines, without retaining evicted entries.
+let nextId = 0;
+const keys = new WeakMap<LogEntry, number>();
+const expanded = ref(new WeakSet<LogEntry>());
+function rowId(entry: LogEntry) {
+  if (!keys.has(entry)) keys.set(entry, ++nextId);
+  return keys.get(entry)!;
 }
 
-function toggle(key: string) {
-  const next = new Set(expanded.value);
-  if (next.has(key)) next.delete(key);
-  else next.add(key);
-  expanded.value = next;
+const columns = computed(() => {
+  if (!props.summary || !props.showLabels) return [];
+  const names = new Set<string>();
+  for (const entry of page.value) for (const key of Object.keys(entry.labels)) names.add(key);
+  const cols: { key: string; title: string }[] = [];
+  for (const [aliases, title] of [
+    [['app', 'service_name', 'service', 'job'], props.t.app],
+    [['env', 'environment', 'namespace', 'cluster'], props.t.environment],
+  ] as const) {
+    const key = aliases.find(k => names.has(k));
+    if (key) cols.push({ key, title: key === 'namespace' || key === 'cluster' || key === 'job' ? key : title });
+  }
+  return cols;
+});
+const varying = computed(() => props.summary || !props.showLabels ? [] : varyingLabels(props.entries));
+const multiDay = computed(() => {
+  const first = filtered.value[0], last = filtered.value.at(-1);
+  return first && last && formatTimestamp(first.ts, props.utc).slice(0, 10) !== formatTimestamp(last.ts, props.utc).slice(0, 10);
+});
+
+// Cache display work for unchanged rows, including highlighted segments.
+const describe = computed(() => {
+  const { terms, utc, summary } = props;
+  function build(entry: LogEntry) {
+    const { level, message } = describeLog(entry);
+    const text = summary ? message : entry.line;
+    const segments = highlightSegments(text, terms);
+    const hidden = terms.length && text !== entry.line && !segments.some(s => s.match)
+      && highlightSegments(entry.line, terms).some(s => s.match);
+    return { entry, level, segments, hidden, id: rowId(entry), time: formatTimestamp(entry.ts, utc) };
+  }
+  const cache = new WeakMap<LogEntry, ReturnType<typeof build>>();
+  return (entry: LogEntry) => {
+    if (!cache.has(entry)) cache.set(entry, build(entry));
+    return cache.get(entry)!;
+  };
+});
+const rows = computed(() => page.value.map(describe.value));
+function toggle(entry: LogEntry) {
+  if (expanded.value.has(entry)) expanded.value.delete(entry);
+  else {
+    emit('pause');
+    expanded.value.add(entry);
+  }
+}
+
+function selectField(field: FieldFilter | null) {
+  local.value = field;
+  shown.value = pageSize;
 }
 
 function resetPaging() {
-  shown.value = pageSize;
-  expanded.value = new Set();
+  selectField(null);
+  expanded.value = new WeakSet();
 }
 
+function loadMore() {
+  emit('pause');
+  shown.value += pageSize;
+}
 defineExpose({ resetPaging });
 </script>
 
 <template>
-  <div class="log-list" :class="{ wrap }">
-    <div v-for="row in rows" :key="row.key" class="row" :class="[`level-${row.level}`, { open: expanded.has(row.key) }]">
-      <div class="summary" role="button" tabindex="0" @click="toggle(row.key)" @keydown.enter.prevent="toggle(row.key)">
-        <span class="bar" />
-        <span class="time">{{ row.time }}</span>
-        <span v-if="showLabels && row.chips.length" class="chips">
-          <span v-for="[key, value] in row.chips" :key="key" class="chip" :title="`${key}=${value}`">{{ value }}</span>
-        </span>
-        <span class="line"><template v-for="(segment, index) in row.segments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template><span v-if="row.entry.truncated" class="trunc">…</span></span>
-      </div>
-      <div v-if="expanded.has(row.key)" class="details">
-        <div class="details-actions">
-          <button type="button" class="btn" @click="emit('copy', row.entry.line)">{{ t.copy }}</button>
-        </div>
-        <table>
-          <tbody>
-            <tr v-for="(value, key) in row.entry.labels" :key="key">
-              <td class="actions">
-                <button type="button" class="icon" :title="t.include" :aria-label="t.include" @click="emit('filter', String(key), value, '=')">+</button>
-                <button type="button" class="icon" :title="t.exclude" :aria-label="t.exclude" @click="emit('filter', String(key), value, '!=')">−</button>
-              </td>
-              <td class="key">{{ key }}</td>
-              <td class="val">{{ value }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <pre class="full">{{ row.entry.line }}</pre>
-      </div>
+  <div class="log-list" :class="{ wrap, compact: summary, dated: multiDay }">
+    <div v-if="local" class="filter">
+      <Icon name="filter" /><span>{{ t.localFilter }} · {{ filtered.length }}/{{ entries.length }}</span>
+      <code :title="local.value">{{ local.key }} = {{ local.value }}</code>
+      <button type="button" @click="selectField(null)">{{ t.clear }} ×</button>
     </div>
-    <button v-if="entries.length > shown" type="button" class="more" @click="shown += pageSize">
-      +{{ Math.min(pageSize, entries.length - shown) }} / {{ entries.length - shown }}
-    </button>
+    <div v-if="summary" class="cols grid">
+      <span /><span>{{ t.time }} ({{ utc ? 'UTC' : t.local }})</span><span>{{ t.level }}</span>
+      <span v-for="col in columns" :key="col.key" class="col" :title="col.key">{{ col.title }}</span>
+      <span class="line">{{ t.message }}</span>
+    </div>
+    <button v-if="followEnd && remaining" type="button" class="more" @click="loadMore">{{ moreLabel }}</button>
+    <div v-for="row in rows" :key="row.id" class="row" :class="'level-' + row.level">
+      <div class="summary grid" role="button" tabindex="0" :aria-expanded="expanded.has(row.entry)"
+        @click="toggle(row.entry)" @keydown.enter.prevent="toggle(row.entry)" @keydown.space.prevent="toggle(row.entry)">
+        <Icon :name="expanded.has(row.entry) ? 'down' : 'right'" />
+        <span class="time" :title="row.time">{{ summary ? row.time.slice(multiDay ? 5 : 11) : row.time }}</span>
+        <span v-if="summary" class="level"><b>{{ row.level === 'unknown' ? '—' : row.level.toUpperCase() }}</b></span>
+        <span v-for="col in columns" :key="col.key" class="col" :title="col.key + '=' + (row.entry.labels[col.key] ?? '—')">
+          {{ row.entry.labels[col.key] ?? '—' }}
+        </span>
+        <span v-if="varying.length" class="chips">
+          <template v-for="key in varying" :key="key">
+            <span v-if="key in row.entry.labels" class="chip" :title="key + '=' + row.entry.labels[key]">{{ row.entry.labels[key] }}</span>
+          </template>
+        </span>
+        <span class="line"><span v-if="row.hidden" class="hit" :title="t.hidden">● </span><template v-for="(segment, index) in row.segments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template><span v-if="row.entry.truncated">…</span></span>
+      </div>
+      <LogDetails v-if="expanded.has(row.entry)" :entry="row.entry" :t="t" @field="selectField" @copy="emit('copy', $event)"
+        @filter="(key, value, op) => emit('filter', key, value, op)" />
+    </div>
+    <button v-if="!followEnd && remaining" type="button" class="more" @click="loadMore">{{ moreLabel }}</button>
   </div>
 </template>
 
 <style scoped>
-.log-list { font-family: var(--mono); font-size: var(--log-size); line-height: 1.5; }
-.row { border-bottom: 1px solid var(--row-border); content-visibility: auto; contain-intrinsic-size: auto 22px; }
-.summary { display: flex; align-items: flex-start; gap: 10px; padding: 1px 12px 1px 0; cursor: pointer; }
-.summary:hover { background: var(--hover); }
+.log-list { font: var(--log-size)/1.5 var(--mono); container-type: inline-size; --time-width: 103px; }
+.dated { --time-width: 144px; }
+.row { border-bottom: 1px solid var(--row-border); content-visibility: auto; contain-intrinsic-size: auto 29px; --tone: var(--muted); }
+.level-error { --tone: var(--level-error); }
+.level-warn { --tone: var(--level-warn); }
+.level-info { --tone: var(--level-info); }
+.level-debug, .level-trace { --tone: var(--level-debug); }
+.grid { display: flex; gap: 9px; align-items: flex-start; padding: 5px 14px; min-height: 28px; }
+.grid > :first-child { flex: 0 0 14px; color: var(--muted); margin-top: 2px; }
+.cols { position: sticky; top: 0; z-index: 1; align-items: center; font: 12px var(--sans); color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--border); }
+.summary { cursor: pointer; }
+.summary:hover, .summary[aria-expanded=true] { background: var(--hover); }
 .summary:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.bar { flex: none; align-self: stretch; width: 3px; background: var(--level-unknown); }
-.level-error .bar { background: var(--level-error); }
-.level-warn .bar { background: var(--level-warn); }
-.level-info .bar { background: var(--level-info); }
-.level-debug .bar, .level-trace .bar { background: var(--level-debug); }
-.time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.chips { display: flex; flex: none; gap: 4px; max-width: 30%; overflow: hidden; }
-.chip {
-  max-width: 160px;
-  padding: 0 6px;
-  overflow: hidden;
-  border-radius: 3px;
-  background: var(--chip-bg);
-  color: var(--label);
-  font-size: 0.92em;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.time { flex: none; color: var(--muted); white-space: nowrap; }
+.compact .grid > :nth-child(2) { flex: 0 0 var(--time-width); }
+.compact .grid > :nth-child(3) { flex: 0 0 58px; }
+.col { flex: 0 0 82px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compact .level b { font: 600 11px var(--mono); color: var(--tone); background: color-mix(in srgb, var(--tone) 11%, transparent); border-radius: 4px; padding: 2px 6px; }
+.compact .level-error .line { color: var(--tone); }
+.chips { display: flex; gap: 4px; max-width: 26%; overflow: hidden; flex: none; }
+.chip { padding: 0 5px; overflow: hidden; border-radius: 3px; background: var(--chip-bg); color: var(--label); text-overflow: ellipsis; white-space: nowrap; }
 .line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-.wrap .line { white-space: pre-wrap; word-break: break-all; }
+.wrap .summary .line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-list:not(.compact) .summary { padding: 2px 8px; border-left: 3px solid var(--tone); }
 mark { border-radius: 2px; background: var(--mark-bg); color: inherit; }
-.trunc { color: var(--muted); }
-.details { padding: 6px 12px 10px 16px; background: var(--details-bg); }
-.details-actions { margin-bottom: 6px; }
-table { border-collapse: collapse; font-size: 0.95em; }
-td { padding: 1px 8px 1px 0; vertical-align: top; }
-.key { color: var(--label); white-space: nowrap; }
-.val { word-break: break-all; }
-.actions { white-space: nowrap; }
-.icon, .btn, .more {
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel);
-  color: var(--fg);
-  font: inherit;
-  font-family: var(--sans);
-  cursor: pointer;
+.hit { color: var(--level-warn); }
+.filter { position: sticky; top: 0; z-index: 2; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: color-mix(in srgb, var(--label) 7%, var(--bg)); font: 12px var(--sans); }
+.filter + .cols { top: 36px; }
+.filter code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button { border: 1px solid var(--border); background: var(--input-bg); color: var(--fg); border-radius: 5px; padding: 3px 8px; font: 12px var(--sans); cursor: pointer; }
+.more { display: block; margin: 10px auto; }
+@container (max-width: 710px) { .grid .col:nth-child(5) { display: none; } }
+@container (max-width: 600px) { .grid .col, .chips { display: none; } .grid { padding-inline: 6px; gap: 5px; } }
+@container (max-width: 470px) {
+  .grid.summary { flex-wrap: wrap; }
+  .summary .line { flex-basis: 100%; padding-left: 20px; }
+  .cols .line { display: none; }
 }
-.icon { width: 20px; height: 18px; padding: 0; line-height: 1; }
-.btn { padding: 2px 8px; font-size: 12px; }
-.icon:hover, .btn:hover, .more:hover { border-color: var(--accent); }
-.full { margin: 8px 0 0; max-height: 360px; padding: 8px; overflow: auto; border-radius: 4px; background: var(--input-bg); white-space: pre-wrap; word-break: break-all; }
-.more { display: block; margin: 10px auto; padding: 4px 14px; font-size: 12px; }
 </style>

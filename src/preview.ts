@@ -24,7 +24,7 @@ function generate(startMs: number, endMs: number, count: number) {
     const app = apps[i % apps.length];
     out.push({
       ts: (BigInt(Math.floor(ts)) * 1_000_000n + BigInt(i % 1000)).toString(),
-      line: `level=${level} ts=${new Date(ts).toISOString()} caller=${app}/handler.go:${100 + (i % 80)} msg="${msg}"`,
+      line: `level=${level} ts=${new Date(ts).toISOString()} caller=${app}/handler.go:${100 + (i % 80)} msg=${JSON.stringify(msg)}`,
       labels: { app, namespace: namespaces[i % 2], level },
       stream: i % 8,
     });

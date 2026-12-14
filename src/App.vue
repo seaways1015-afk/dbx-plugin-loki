@@ -1,25 +1,26 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { call, errorMessage, loadState, plugin, saveState, type HistogramResult, type LogEntry, type QueryForm, type QueryResult } from './bridge';
 import { messages } from './i18n';
 import {
-  addHistory, addLabelMatcher, compareNs, datetimeLocalToMs, formatBytes, formatTimestamp, isMetricQuery,
-  lineFilterTerms, LiveCursor, msToDatetimeLocal, msToNs, rangePresets,
+  addHistory, addLabelMatcher, customWindow, formatBytes, formatTimestamp, isMetricQuery,
+  lineFilterTerms, msToDatetimeLocal, msToNs, presetWindow, rangePresets, type TimeWindow,
 } from './logql';
 import LabelBrowser from './components/LabelBrowser.vue';
 import LogList from './components/LogList.vue';
 import LogQLEditor from './components/LogQLEditor.vue';
 import MetricView from './components/MetricView.vue';
 import VolumeHistogram from './components/VolumeHistogram.vue';
+import Icon from './components/Icon.vue';
+import QueryLibrary from './components/QueryLibrary.vue';
+import { savedQueries, type NamedQuery } from './logFields';
+import { useLiveTail } from './useLiveTail';
 
-type Settings = { range: string; limit: number; direction: 'backward' | 'forward'; wrap: boolean; showLabels: boolean; utc: boolean };
-
-const liveIntervalMs = 2000;
-const liveBuffer = 5000;
-// A failed poll is retried with a growing delay (4, 8, 16, 16, 16 s) before
-// live tail gives up, so a short network or Loki hiccup does not stop it.
-const liveMaxRetries = 5;
-const liveMaxDelayMs = 16_000;
+type Settings = {
+  range: string; limit: number; direction: 'backward' | 'forward';
+  wrap: boolean; showLabels: boolean; utc: boolean; summary: boolean;
+  collapsed: boolean; labelWidth: number; hideLabels: boolean;
+};
 
 const locale = ref(window.dbxPlugin?.locale ?? navigator.language);
 const t = computed(() => messages(locale.value));
@@ -29,14 +30,55 @@ const preview = Boolean((window as { __LOKI_PREVIEW__?: boolean }).__LOKI_PREVIE
 
 const query = ref('');
 const history = ref<string[]>([]);
-const showHistory = ref(false);
-const settings = ref<Settings>({ range: '1h', limit: 1000, direction: 'backward', wrap: false, showLabels: true, utc: false });
+const favorites = shallowRef<NamedQuery[]>([]);
+const temporary = ref(false);
+const menu = ref<'library' | 'display' | null>(null);
+const settings = ref<Settings>({
+  range: '1h', limit: 1000, direction: 'backward', wrap: false, showLabels: true, utc: false,
+  summary: true, collapsed: false, labelWidth: 212, hideLabels: false,
+});
 const customFrom = ref('');
 const customTo = ref('');
-
+const zoomHistory = ref<{ range: string; window: TimeWindow }[]>([]);
+const results = ref<HTMLElement>();
 const labels = ref<string[]>([]);
-// Below 720px the label browser becomes a drawer opened from the query bar.
-const labelsOpen = ref(false);
+
+const compactPane = window.matchMedia('(max-width: 980px)');
+const compact = ref(compactPane.matches);
+const drawer = ref(false);
+const labelsOpen = computed(() => compact.value ? drawer.value : !settings.value.hideLabels);
+
+function resizeLayout() {
+  compact.value = compactPane.matches;
+  drawer.value = false;
+  menu.value = null;
+}
+
+function toggleLabels() {
+  if (compact.value) drawer.value = !drawer.value;
+  else {
+    settings.value.hideLabels = !settings.value.hideLabels;
+    saveSettings();
+  }
+}
+
+function resizeBy(delta: number) {
+  settings.value.labelWidth = Math.min(360, Math.max(160, settings.value.labelWidth + delta));
+}
+
+function dragPane(event: PointerEvent) {
+  if ((event.currentTarget as HTMLElement).hasPointerCapture(event.pointerId)) resizeBy(event.movementX);
+}
+
+function closeMenus(event: Event) {
+  if (!(event.target as Element)?.closest('.popup-host')) menu.value = null;
+}
+
+function escapeMenus() {
+  menu.value = null;
+  drawer.value = false;
+}
+
 const labelsLoading = ref(false);
 const labelsError = ref('');
 const labelsTruncated = ref(false);
@@ -52,10 +94,30 @@ const error = ref('');
 const notice = ref('');
 const ranQuery = ref('');
 
-const live = ref(false);
-const liveFailures = ref(0);
-let liveTimer: ReturnType<typeof setTimeout> | undefined;
-let liveCursor: LiveCursor | undefined;
+const newestFirst = computed(() => settings.value.direction === 'backward');
+const { live, liveFailures, liveMaxRetries, paused, pending, displayed, pause, resume, startTail, stopLive } =
+  useLiveTail(entries, newestFirst, result, error);
+// Keep the tail's direction and paging when polling is stopped.
+const tailResult = ref(false);
+function scrollToLatest() {
+  if (results.value) results.value.scrollTop = newestFirst.value ? 0 : results.value.scrollHeight;
+}
+
+function followLatest() {
+  resume();
+  void nextTick(scrollToLatest);
+}
+
+watch(displayed, () => {
+  if (live.value && !paused.value) scrollToLatest();
+}, { flush: 'post' });
+function onScroll() {
+  const box = results.value;
+  if (!live.value || paused.value || !box) return;
+  const distance = newestFirst.value ? box.scrollTop : box.scrollHeight - box.clientHeight - box.scrollTop;
+  if (distance > 24) pause();
+}
+
 let runToken = 0;
 let labelsToken = 0;
 
@@ -71,37 +133,57 @@ const statsLine = computed(() => {
   const parts: string[] = [];
   if (!isMetric.value) {
     parts.push(`${entries.value.length.toLocaleString()} ${t.value.lines}`);
-    if (stats.streams) parts.push(`${stats.streams} ${t.value.streams}`);
+    if (!tailResult.value && stats.streams) parts.push(`${stats.streams} ${t.value.streams}`);
   } else if (result.value?.series) {
     parts.push(`${result.value.series.length} ${t.value.series}`);
   }
-  if (stats.bytesProcessed) parts.push(`${formatBytes(stats.bytesProcessed)} ${t.value.processed}`);
-  if (stats.execTimeSeconds) parts.push(`${(stats.execTimeSeconds * 1000).toFixed(0)} ms`);
+  if (!tailResult.value && stats.bytesProcessed) parts.push(`${formatBytes(stats.bytesProcessed)} ${t.value.processed}`);
+  if (!tailResult.value && stats.execTimeSeconds) parts.push(`${(stats.execTimeSeconds * 1000).toFixed(0)} ms`);
   return parts.join(' · ');
 });
 
-function currentWindow(): { startMs: number; endMs: number } {
-  if (settings.value.range === 'custom') {
-    const from = datetimeLocalToMs(customFrom.value);
-    const to = datetimeLocalToMs(customTo.value) ?? Date.now();
-    if (from !== null && from < to) return { startMs: from, endMs: to };
-  }
-  const preset = rangePresets.find(item => item.id === settings.value.range) ?? rangePresets[2];
-  const endMs = Date.now();
-  return { startMs: endMs - preset.seconds * 1000, endMs };
+function currentWindow() {
+  return settings.value.range === 'custom' ? customWindow(customFrom.value, customTo.value) : presetWindow(settings.value.range);
 }
 
 function windowForm(range = currentWindow()): QueryForm {
+  if (!range) throw new Error(t.value.invalidRange);
   return { start: msToNs(range.startMs), end: msToNs(range.endMs) };
 }
 
-async function persist() {
-  await saveState('settings', settings.value);
-  await saveState('history', history.value);
-  await saveState('lastQuery', query.value);
+function saveSettings() {
+  void saveState('settings', { ...settings.value });
 }
 
-async function loadLabels() {
+function recordQuery(q: string) {
+  history.value = addHistory(history.value, q);
+  saveSettings();
+  void saveState('history', [...history.value]);
+  void saveState('lastQuery', q);
+}
+
+let storing = Promise.resolve();
+function saveFavorites(items: NamedQuery[]) {
+  favorites.value = items;
+  storing = storing.then(async () => {
+    temporary.value = !await saveState('favorites', items);
+  });
+}
+
+function changeDirection() {
+  saveSettings();
+  if (!result.value || isMetric.value) return;
+  // A direction toggle must never execute an unsubmitted editor draft.
+  if (!tailResult.value && !loading.value && query.value.trim() === ranQuery.value) {
+    void run();
+    return;
+  }
+  entries.value = entries.value.slice().reverse();
+  if (tailResult.value) followLatest();
+  else if (results.value) results.value.scrollTop = 0;
+}
+
+async function loadLabels(range = currentWindow()) {
   const connection = connectionId.value;
   if (!connection) return;
   const token = ++labelsToken;
@@ -109,7 +191,7 @@ async function loadLabels() {
   labelsError.value = '';
   labelsTruncated.value = false;
   try {
-    const response = await call<{ labels: string[] | null; truncated?: boolean }>(connection, 'loki/labels', windowForm());
+    const response = await call<{ labels: string[] | null; truncated?: boolean }>(connection, 'loki/labels', windowForm(range));
     if (token !== labelsToken) return;
     labels.value = response.labels ?? [];
     labelsTruncated.value = response.truncated ?? false;
@@ -133,20 +215,24 @@ function metricStep(range: { startMs: number; endMs: number }): number {
   return Math.max(1, Math.ceil((range.endMs - range.startMs) / 1000 / 250));
 }
 
-async function run() {
+async function run(range = currentWindow()) {
   const q = query.value.trim();
   const connection = connectionId.value;
   if (!q || !connection) return;
+  if (!range) {
+    error.value = t.value.invalidRange;
+    return;
+  }
+  if (q !== ranQuery.value) zoomHistory.value = [];
   stopLive();
+  tailResult.value = false;
   const token = ++runToken;
-  const range = currentWindow();
   loading.value = true;
   histogram.value = null;
   error.value = '';
   notice.value = '';
-  showHistory.value = false;
-  history.value = addHistory(history.value, q);
-  void persist();
+  menu.value = null;
+  recordQuery(q);
   try {
     const metric = isMetricQuery(q);
     const form: QueryForm = { ...windowForm(range), query: q, limit: settings.value.limit, direction: settings.value.direction };
@@ -154,11 +240,13 @@ async function run() {
     const queryResult = await call<QueryResult>(connection, 'loki/query_range', form);
     if (token !== runToken) return;
     result.value = queryResult;
-    entries.value = queryResult.entries ?? [];
+    const rows = queryResult.entries ?? [];
+    entries.value = form.direction === settings.value.direction ? rows : rows.slice().reverse();
     limitHit.value = queryResult.resultType === 'streams' && queryResult.stats.entries >= (form.limit ?? 0);
     resultWindow.value = range;
     ranQuery.value = q;
     logList.value?.resetPaging();
+    if (results.value) results.value.scrollTop = 0;
     if (queryResult.resultType === 'streams') {
       void call<HistogramResult>(connection, 'loki/histogram', { ...windowForm(range), query: q })
         .then(volume => {
@@ -180,12 +268,6 @@ async function run() {
   }
 }
 
-function newestTimestamp(list: LogEntry[]): string {
-  let newest = '';
-  for (const entry of list) if (!newest || compareNs(entry.ts, newest) > 0) newest = entry.ts;
-  return newest;
-}
-
 function startLive() {
   const q = query.value.trim();
   if (!q || isMetricQuery(q) || !connectionId.value) return;
@@ -194,58 +276,23 @@ function startLive() {
   if (ranQuery.value !== q || isMetric.value) {
     result.value = { resultType: 'streams', entries: [], truncated: false, stats: { streams: 0, entries: 0, bytesProcessed: 0, execTimeSeconds: 0 } };
     entries.value = [];
-    histogram.value = null;
     ranQuery.value = q;
-    history.value = addHistory(history.value, q);
-    void persist();
+    resultWindow.value = { startMs: Date.now(), endMs: Date.now() };
+    logList.value?.resetPaging();
+    recordQuery(q);
   }
+  histogram.value = null;
+  zoomHistory.value = [];
   error.value = '';
-  live.value = true;
-  liveFailures.value = 0;
-  liveCursor = new LiveCursor(newestTimestamp(entries.value) || msToNs(Date.now()), entries.value);
-  void poll();
-}
-
-async function poll() {
-  if (!live.value || !liveCursor) return;
-  const cursor = liveCursor;
-  try {
-    const response = await call<QueryResult>(connectionId.value, 'loki/tail', { query: ranQuery.value, start: cursor.start }, 30_000);
-    if (!live.value || cursor !== liveCursor) return;
-    if (response.truncated && result.value && !result.value.truncated) {
-      result.value = { ...result.value, truncated: true };
-    }
-    const fresh = cursor.accept(response.entries ?? []);
-    if (fresh.length) {
-      // Late lines can be older than lines already shown, so re-sort instead of prepending.
-      const backward = settings.value.direction === 'backward';
-      const merged = entries.value.concat(fresh).sort((a, b) => (backward ? compareNs(b.ts, a.ts) : compareNs(a.ts, b.ts)));
-      entries.value = backward ? merged.slice(0, liveBuffer) : merged.slice(-liveBuffer);
-    }
-    liveFailures.value = 0;
-  } catch (err) {
-    if (!live.value || cursor !== liveCursor) return;
-    liveFailures.value += 1;
-    if (liveFailures.value > liveMaxRetries) {
-      error.value = errorMessage(err);
-      stopLive();
-      return;
-    }
-    liveTimer = setTimeout(poll, Math.min(liveIntervalMs * 2 ** liveFailures.value, liveMaxDelayMs));
-    return;
-  }
-  liveTimer = setTimeout(poll, liveIntervalMs);
-}
-
-function stopLive() {
-  live.value = false;
-  if (liveTimer) clearTimeout(liveTimer);
-  liveTimer = undefined;
+  limitHit.value = false;
+  tailResult.value = true;
+  startTail(connectionId.value, q);
+  followLatest();
 }
 
 function pickLabel(label: string, value: string, operator: '=' | '!=') {
   query.value = addLabelMatcher(query.value, label, value, operator);
-  labelsOpen.value = false;
+  drawer.value = false;
 }
 
 function applyFilterAndRun(label: string, value: string, operator: '=' | '!=') {
@@ -253,30 +300,47 @@ function applyFilterAndRun(label: string, value: string, operator: '=' | '!=') {
   void run();
 }
 
+function setCustom(range: TimeWindow) {
+  customFrom.value = msToDatetimeLocal(range.startMs);
+  customTo.value = msToDatetimeLocal(range.endMs);
+}
+
+function refresh(range = currentWindow()) {
+  if (!range) {
+    error.value = t.value.invalidRange;
+    return;
+  }
+  error.value = '';
+  void loadLabels(range);
+  if (query.value.trim()) void run(range);
+  else saveSettings();
+}
+
 function zoom(startMs: number, endMs: number) {
+  if (startMs >= endMs) return;
+  zoomHistory.value.push({ range: settings.value.range, window: resultWindow.value });
   settings.value.range = 'custom';
-  // The inputs hold whole minutes: round the start down and the end up.
-  customFrom.value = msToDatetimeLocal(startMs);
-  customTo.value = msToDatetimeLocal(Math.ceil(endMs / 60_000) * 60_000);
-  void run();
+  setCustom({ startMs, endMs });
+  refresh({ startMs, endMs });
 }
 
-function changeRange() {
-  if (settings.value.range === 'custom' && !customFrom.value) {
-    const { startMs, endMs } = currentWindowFromPreset();
-    customFrom.value = msToDatetimeLocal(startMs);
-    customTo.value = msToDatetimeLocal(endMs);
-  }
-  void persist();
-  if (settings.value.range !== 'custom') {
-    void loadLabels();
-    if (ranQuery.value) void run();
-  }
+function zoomBack() {
+  const previous = zoomHistory.value.pop();
+  if (!previous) return;
+  settings.value.range = previous.range;
+  if (previous.range === 'custom') setCustom(previous.window);
+  refresh(previous.window);
 }
 
-function currentWindowFromPreset() {
-  const endMs = Date.now();
-  return { startMs: endMs - 3600_000, endMs };
+function changeRange(event: Event) {
+  const next = (event.target as HTMLSelectElement).value;
+  if (next === 'custom') setCustom(presetWindow(settings.value.range, Math.floor(Date.now() / 1000) * 1000));
+  settings.value.range = next;
+  zoomHistory.value = [];
+  if (next !== 'custom') {
+    if (ranQuery.value) refresh();
+    else { saveSettings(); void loadLabels(); }
+  }
 }
 
 async function copy(text: string) {
@@ -300,15 +364,16 @@ function flash(message: string) {
 async function askAi() {
   const api = plugin();
   if (!api.ai) return;
-  const sample = entries.value.slice(0, 150).map(entry => `${formatTimestamp(entry.ts, true)} ${JSON.stringify(entry.labels)} ${entry.line.slice(0, 1000)}`);
+  const visible = displayed.value;
+  const sample = visible.slice(0, 150).map(entry => `${formatTimestamp(entry.ts, true)} ${JSON.stringify(entry.labels)} ${entry.line.slice(0, 1000)}`);
   await api.ai.openConversation({
     title: `Loki: ${ranQuery.value.slice(0, 60)}`,
     prompt: t.value.askAiPrompt,
     context: {
       connectionId: connectionId.value,
       query: ranQuery.value,
-      range: { from: new Date(resultWindow.value.startMs).toISOString(), to: new Date(resultWindow.value.endMs).toISOString() },
-      totalLines: entries.value.length,
+      range: { from: new Date(resultWindow.value.startMs).toISOString(), to: new Date(tailResult.value ? Date.now() : resultWindow.value.endMs).toISOString() },
+      totalLines: visible.length,
       lines: sample,
     },
     mode: 'ask',
@@ -317,7 +382,7 @@ async function askAi() {
 
 function useHistory(item: string) {
   query.value = item;
-  showHistory.value = false;
+  menu.value = null;
   void run();
 }
 
@@ -343,10 +408,13 @@ function changeConnection(next: string) {
   ++labelsToken;
   stopLive();
   connectionId.value = next;
+  zoomHistory.value = [];
+  tailResult.value = false;
+  menu.value = null;
   labels.value = [];
   labelsLoading.value = false;
   labelsError.value = '';
-  labelsOpen.value = false;
+  drawer.value = false;
   labelsTruncated.value = false;
   result.value = null;
   entries.value = [];
@@ -360,9 +428,17 @@ function changeConnection(next: string) {
   void loadLabels();
 }
 
+function onKey(event: KeyboardEvent) {
+  if (event.key === 'Escape') escapeMenus();
+}
+
 onMounted(async () => {
   applyTheme();
   window.addEventListener('dbx-plugin-env', onEnv);
+  compactPane.addEventListener('change', resizeLayout);
+  document.addEventListener('pointerdown', closeMenus);
+  document.addEventListener('keydown', onKey);
+
   if (!window.dbxPlugin) {
     bridgeError.value = t.value.notConnectedBody;
     return;
@@ -375,13 +451,16 @@ onMounted(async () => {
   }
   if (disposed) return;
   onEnv();
-  const [savedSettings, savedHistory, savedQuery] = await Promise.all([
+  const [savedSettings, savedHistory, savedQuery, savedFavorites] = await Promise.all([
     loadState<Partial<Settings>>('settings'),
     loadState<string[]>('history'),
     loadState<string>('lastQuery'),
+    loadState<NamedQuery[]>('favorites'),
   ]);
   if (disposed) return;
   if (savedSettings) settings.value = { ...settings.value, ...savedSettings, range: savedSettings.range === 'custom' ? '1h' : savedSettings.range ?? '1h' };
+  favorites.value = savedQueries(savedFavorites);
+  temporary.value = !window.dbxPlugin.capabilities?.storage;
   if (savedHistory) history.value = savedHistory;
   if (savedQuery) query.value = savedQuery;
   connectionId.value = window.dbxPlugin.context?.connectionId ?? '';
@@ -400,6 +479,9 @@ onBeforeUnmount(() => {
   if (noticeTimer) clearTimeout(noticeTimer);
   offContext?.();
   window.removeEventListener('dbx-plugin-env', onEnv);
+  compactPane.removeEventListener('change', resizeLayout);
+  document.removeEventListener('pointerdown', closeMenus);
+  document.removeEventListener('keydown', onKey);
 });
 </script>
 
@@ -410,10 +492,10 @@ onBeforeUnmount(() => {
       <h2>{{ t.notConnectedTitle }}</h2>
       <p>{{ bridgeError || t.notConnectedBody }}</p>
     </div>
-    <div v-else :key="connectionId" class="layout" :class="{ 'labels-open': labelsOpen }">
-      <div v-if="labelsOpen" class="labels-backdrop" @click="labelsOpen = false" />
+    <div v-else :key="connectionId" class="layout" :style="{ '--pane': settings.labelWidth + 'px' }">
+      <div v-if="drawer" class="labels-backdrop" @click="drawer = false" />
       <LabelBrowser
-        ref="labelBrowser"
+        ref="labelBrowser" v-show="labelsOpen"
         class="label-pane"
         :labels="labels"
         :loading="labelsLoading"
@@ -422,106 +504,114 @@ onBeforeUnmount(() => {
         :t="t"
         :load-values="loadLabelValues"
         @pick="pickLabel"
-        @retry="loadLabels"
+        @retry="loadLabels()"
       />
+      <div v-if="labelsOpen && !compact" role="separator" class="resize" tabindex="0" aria-orientation="vertical"
+        :aria-label="t.resize" :aria-valuenow="settings.labelWidth" aria-valuemin="160" aria-valuemax="360"
+        @pointerdown="($event.currentTarget as HTMLElement).setPointerCapture($event.pointerId)" @pointermove="dragPane"
+        @lostpointercapture="saveSettings" @keydown.left.prevent="resizeBy(-12); saveSettings()"
+        @keydown.right.prevent="resizeBy(12); saveSettings()" />
       <main class="main">
         <div class="query-bar">
-          <LogQLEditor v-model="query" :placeholder="'{app=&quot;api&quot;} |= &quot;error&quot;'" :labels="labels" :load-values="editorValues" @run="run" />
+          <button class="btn labels-toggle" type="button" :aria-expanded="labelsOpen" :aria-label="t.labels" :title="t.labels" @click="toggleLabels">
+            <Icon name="tag" /><span>{{ t.labels }}</span>
+          </button>
+          <LogQLEditor v-model="query" :placeholder="'{app=&quot;api&quot;} |= &quot;error&quot;'" :labels="labels" :load-values="editorValues" @run="run()" />
           <div class="query-actions">
-            <button class="btn labels-toggle" type="button" :aria-expanded="labelsOpen" @click="labelsOpen = !labelsOpen">{{ t.labels }}</button>
-            <button class="btn primary" type="button" :disabled="loading || !query.trim()" :title="t.runHint" @click="run">
-              {{ loading ? t.running : t.run }}
-            </button>
-            <button
-              class="btn"
-              :class="{ live }"
-              type="button"
-              :disabled="!query.trim() || isMetricQuery(query)"
-              :aria-pressed="live"
-              @click="live ? stopLive() : startLive()"
-            >
-              <span class="dot" />{{ live ? t.stop : t.live }}
-            </button>
-            <div class="history-wrap">
-              <button class="btn" type="button" :aria-expanded="showHistory" @click="showHistory = !showHistory">{{ t.history }}</button>
-              <div v-if="showHistory" class="history">
-                <div v-if="!history.length" class="hint">{{ t.noHistory }}</div>
-                <button v-for="item in history" :key="item" type="button" class="history-item" @click="useHistory(item)">{{ item }}</button>
-              </div>
+            <div class="popup-host">
+              <button class="btn history" type="button" :aria-label="t.history + ' / ' + t.saved" :title="t.history + ' / ' + t.saved"
+                :aria-expanded="menu === 'library'" @click="menu = menu === 'library' ? null : 'library'">
+                <Icon name="history" /><span>{{ t.history }}</span>
+              </button>
+              <QueryLibrary v-if="menu === 'library'" :t="t" :history="history" :favorites="favorites" :query="query"
+                :temporary="temporary" @select="useHistory" @update="saveFavorites" />
             </div>
+            <button class="btn" :class="{ live }" type="button" :disabled="!live && (!query.trim() || isMetricQuery(query))"
+              :aria-pressed="live" @click="live ? stopLive() : startLive()">
+              <Icon :name="live ? 'stop' : 'tail'" />{{ live ? t.stop : t.live }}
+            </button>
+            <button class="btn primary" type="button" :disabled="loading || !query.trim()" :title="t.runHint" @click="run()">
+              <Icon name="run" />{{ loading ? t.running : t.run }}
+            </button>
           </div>
         </div>
         <div class="toolbar">
-          <label class="field">
-            <span>{{ t.range }}</span>
-            <select v-model="settings.range" @change="changeRange">
+          <label class="field"><Icon name="clock" />
+            <select :value="settings.range" :aria-label="t.range" @change="changeRange">
               <option v-for="preset in rangePresets" :key="preset.id" :value="preset.id">{{ t.presets[preset.id] }}</option>
               <option value="custom">{{ t.custom }}</option>
             </select>
           </label>
-          <template v-if="settings.range === 'custom'">
-            <label class="field"><span>{{ t.from }}</span><input v-model="customFrom" type="datetime-local" /></label>
-            <label class="field"><span>{{ t.to }}</span><input v-model="customTo" type="datetime-local" /></label>
-            <button class="btn small" type="button" @click="loadLabels(); run()">{{ t.apply }}</button>
-          </template>
+          <button v-if="zoomHistory.length" class="btn small undo" type="button" @click="zoomBack"><Icon name="back" />{{ t.zoomBack }}</button>
           <label class="field">
             <span>{{ t.limit }}</span>
-            <select v-model.number="settings.limit" @change="persist">
+            <select v-model.number="settings.limit" :aria-label="t.limit" @change="saveSettings">
               <option v-for="n in [100, 500, 1000, 2000, 5000]" :key="n" :value="n">{{ n }}</option>
             </select>
           </label>
-          <select v-model="settings.direction" class="plain" @change="persist">
-            <option value="backward">{{ t.newestFirst }}</option>
-            <option value="forward">{{ t.oldestFirst }}</option>
-          </select>
-          <span class="spacer" />
-          <label class="check"><input v-model="settings.wrap" type="checkbox" @change="persist" />{{ t.wrap }}</label>
-          <label class="check"><input v-model="settings.showLabels" type="checkbox" @change="persist" />{{ t.showLabels }}</label>
-          <label class="check"><input v-model="settings.utc" type="checkbox" @change="persist" />{{ t.utc }}</label>
+          <label class="field">
+            <Icon name="sort" />
+            <select v-model="settings.direction" :aria-label="t.direction" @change="changeDirection">
+              <option value="backward">{{ t.newestFirst }}</option>
+              <option value="forward">{{ t.oldestFirst }}</option>
+            </select>
+          </label>
+          <div class="popup-host options">
+            <button type="button" class="btn small" :aria-label="t.viewOptions" :title="t.viewOptions"
+              :aria-expanded="menu === 'display'" @click="menu = menu === 'display' ? null : 'display'">
+              <Icon name="settings" /><span>{{ t.viewOptions }}</span><Icon name="down" />
+            </button>
+            <div v-if="menu === 'display'" class="popover">
+              <label><input v-model="settings.wrap" type="checkbox" @change="saveSettings" />{{ t.wrap }}</label>
+              <label><input v-model="settings.showLabels" type="checkbox" @change="saveSettings" />{{ t.showLabels }}</label>
+              <label><input v-model="settings.utc" type="checkbox" @change="saveSettings" />{{ t.utc }}</label>
+            </div>
+          </div>
         </div>
-
-        <div v-if="error" class="error-box" role="alert"><b>{{ t.error }}:</b> {{ error }}</div>
-
+        <div v-if="settings.range === 'custom'" class="custom toolbar">
+          <label>{{ t.from }} <input v-model="customFrom" type="datetime-local" step="any" /></label>
+          <label>{{ t.to }} <input v-model="customTo" type="datetime-local" step="any" /></label>
+          <button class="btn small" type="button" @click="zoomHistory = []; refresh()">{{ t.apply }}</button>
+        </div>
+        <div v-if="error" class="error-box" role="alert"><b>{{ t.error }}</b> {{ error }}</div>
         <VolumeHistogram
           v-if="histogram && histogram.buckets.length && !live"
-          :data="histogram"
-          :start-ms="resultWindow.startMs"
-          :end-ms="resultWindow.endMs"
-          :utc="settings.utc"
-          :t="t"
-          @zoom="zoom"
+          :data="histogram" :start-ms="resultWindow.startMs" :end-ms="resultWindow.endMs"
+          :utc="settings.utc" :t="t" :collapsed="settings.collapsed"
+          @toggle="settings.collapsed = !settings.collapsed; saveSettings()" @zoom="zoom"
         />
 
         <div v-if="result" class="stats">
-          <span v-if="live" class="live-badge"><span class="dot" />{{ t.liveOn }}</span>
-          <span v-if="live && liveFailures" class="warn">{{ t.liveRetrying }} ({{ liveFailures }}/{{ liveMaxRetries }})</span>
+          <strong v-if="!live">{{ t.results }}</strong>
+          <span v-else class="live-badge"><span class="dot" />{{ t.liveOn }}</span>
           <span>{{ statsLine }}</span>
-          <span v-if="result.truncated" class="warn">· {{ t.truncated }}</span>
-          <span v-else-if="limitHit && !live" class="warn">· {{ t.limitReached }}</span>
-          <span class="spacer" />
-          <span v-if="notice" class="notice">{{ notice }}</span>
+          <button v-if="live && !paused" type="button" class="btn small pause" @click="pause"><Icon name="pause" />{{ t.pause }}</button>
+          <button v-if="live && paused" type="button" class="btn small resume" @click="followLatest">
+            <span v-if="pending">+{{ pending }} {{ t.pending }} · </span>{{ t.jump }}
+          </button>
+          <span v-if="notice" class="notice" role="status">{{ notice }}</span>
+          <div class="spacer" />
           <button v-if="canAskAi && !isMetric && entries.length" class="btn small" type="button" @click="askAi">{{ t.askAi }}</button>
+          <div v-if="!isMetric" class="switch">
+            <button type="button" :aria-pressed="settings.summary" @click="settings.summary = true; saveSettings()">{{ t.summary }}</button>
+            <button type="button" :aria-pressed="!settings.summary" @click="settings.summary = false; saveSettings()">{{ t.raw }}</button>
+          </div>
         </div>
+        <div v-if="live && query.trim() !== ranQuery" class="plain-note">{{ t.liveQuery }} <code>{{ ranQuery }}</code></div>
+        <div v-if="live && liveFailures" class="warn">{{ t.liveRetrying }} ({{ liveFailures }}/{{ liveMaxRetries }})</div>
+        <div v-if="result?.truncated" class="warn">{{ t.truncated }}</div>
+        <div v-else-if="limitHit && !live" class="warn">{{ t.limitReached }}</div>
 
-        <div class="results">
+        <div ref="results" class="results" @scroll="onScroll">
           <div v-if="!result && !loading && !error" class="empty-state inline">
             <h3>{{ t.emptyTitle }}</h3>
             <p>{{ t.emptyBody }}</p>
           </div>
           <MetricView v-else-if="result && isMetric" :result="result" :utc="settings.utc" :t="t" />
           <div v-else-if="result && !entries.length && !live" class="hint pad">{{ t.noResults }}</div>
-          <LogList
-            v-else-if="result"
-            ref="logList"
-            :entries="entries"
-            :terms="terms"
-            :wrap="settings.wrap"
-            :show-labels="settings.showLabels"
-            :utc="settings.utc"
-            :t="t"
-            @filter="applyFilterAndRun"
-            @copy="copy"
-          />
+          <LogList v-else-if="result" ref="logList" :entries="displayed" :terms="terms" :wrap="settings.wrap"
+            :summary="settings.summary" :show-labels="settings.showLabels" :utc="settings.utc" :t="t"
+            :follow-end="tailResult && !newestFirst" @pause="pause" @filter="applyFilterAndRun" @copy="copy" />
         </div>
       </main>
     </div>
@@ -531,10 +621,10 @@ onBeforeUnmount(() => {
 <style>
 :root {
   --bg: var(--color-background, #ffffff);
-  --fg: var(--color-foreground, #18181b);
+  --fg: var(--color-foreground, #17253c);
   --panel: var(--color-card, #fafafa);
-  --muted: var(--color-muted-foreground, #71717a);
-  --border: var(--color-border, #e4e4e7);
+  --muted: var(--color-muted-foreground, #657083);
+  --border: var(--color-border, #dfe5ec);
   --row-border: color-mix(in srgb, var(--border) 55%, transparent);
   --hover: color-mix(in srgb, var(--fg) 5%, transparent);
   --input-bg: var(--color-background, #ffffff);
@@ -545,15 +635,15 @@ onBeforeUnmount(() => {
   --sans: var(--font-sans, Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif);
   --mono: var(--font-mono, ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, Consolas, monospace);
   --editor-size: 13px;
-  --log-size: 12px;
+  --log-size: 13px;
   --label: #7c3aed;
   --chip-bg: color-mix(in srgb, #7c3aed 9%, transparent);
   --mark-bg: color-mix(in srgb, #f59e0b 38%, transparent);
   --details-bg: color-mix(in srgb, var(--fg) 3%, transparent);
-  --level-error: #e5484d;
-  --level-warn: #f5a524;
-  --level-info: #3fb27f;
-  --level-debug: #6e9fff;
+  --level-error: #bc303c;
+  --level-warn: #9f5900;
+  --level-info: #12765e;
+  --level-debug: #49649b;
   --level-unknown: color-mix(in srgb, var(--fg) 15%, transparent);
   --lq-string: #0a7d3e;
   --lq-number: #b45309;
@@ -579,6 +669,10 @@ onBeforeUnmount(() => {
   --lq-operator: #f78fc4;
   --lq-label: #c4a5ff;
   --lq-comment: #8b8b94;
+  --level-error: #ff9097;
+  --level-info: #5ddbb6;
+  --level-debug: #a5befb;
+  --level-warn: #ffbf68;
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -586,120 +680,4 @@ html, body, #app { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 13px; font-variant-ligatures: none; }
 </style>
 
-<style scoped>
-.app { display: flex; flex-direction: column; height: 100%; }
-.preview-banner { padding: 4px 12px; background: #f59e0b; color: #1c1917; font-size: 12px; font-weight: 600; }
-.layout { position: relative; display: grid; flex: 1; grid-template-columns: minmax(180px, 240px) 1fr; min-height: 0; }
-.btn.labels-toggle, .labels-backdrop { display: none; }
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.query-bar { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px 6px; }
-.query-actions { display: flex; gap: 6px; }
-.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 2px 12px 8px; border-bottom: 1px solid var(--border); font-size: 12px; }
-.field { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); }
-select, input[type='datetime-local'] {
-  padding: 3px 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--input-bg);
-  color: var(--fg);
-  font: inherit;
-}
-select.plain { color: var(--fg); }
-.check { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); cursor: pointer; }
-.spacer { flex: 1; }
-.btn {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--panel);
-  color: var(--fg);
-  font: inherit;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.btn:hover:not(:disabled) { border-color: var(--accent); }
-.btn:disabled { opacity: 0.5; cursor: default; }
-.btn.primary { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
-.btn.small { height: 24px; padding: 0 8px; font-size: 12px; }
-.btn .dot, .live-badge .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-.btn.live { border-color: var(--level-info); color: var(--level-info); }
-.btn.live .dot, .live-badge .dot { background: var(--level-info); animation: pulse 1.2s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: 0.3; } }
-.history-wrap { position: relative; }
-.history {
-  position: absolute;
-  z-index: 10;
-  top: 36px;
-  right: 0;
-  width: min(520px, 70vw);
-  max-height: 320px;
-  padding: 4px;
-  overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--panel);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
-}
-.history-item {
-  display: block;
-  width: 100%;
-  padding: 6px 8px;
-  overflow: hidden;
-  border: 0;
-  border-radius: 4px;
-  background: none;
-  color: var(--fg);
-  font-family: var(--mono);
-  font-size: 12px;
-  text-align: left;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.history-item:hover { background: var(--hover); }
-.error-box {
-  margin: 8px 12px 0;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
-  border-radius: var(--radius);
-  background: color-mix(in srgb, var(--danger) 8%, transparent);
-  color: var(--danger);
-  font-family: var(--mono);
-  font-size: 12px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.stats { display: flex; gap: 6px; align-items: center; min-height: 32px; padding: 4px 12px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 12px; }
-.stats .warn { color: var(--level-warn); }
-.live-badge { display: inline-flex; gap: 6px; align-items: center; margin-right: 6px; color: var(--level-info); font-weight: 600; }
-.notice { color: var(--level-info); }
-.results { flex: 1; min-height: 0; overflow: auto; }
-.empty-state { margin: auto; padding: 48px 24px; max-width: 520px; text-align: center; }
-.empty-state.inline { padding-top: 64px; }
-.empty-state h2, .empty-state h3 { margin: 0 0 8px; }
-.empty-state p { margin: 0; color: var(--muted); line-height: 1.6; }
-.hint { color: var(--muted); font-size: 12px; padding: 6px 8px; }
-.hint.pad { padding: 24px; text-align: center; }
-@media (max-width: 720px) {
-  .layout { grid-template-columns: 1fr; }
-  .label-pane {
-    display: none;
-    position: absolute;
-    z-index: 20;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    width: min(280px, 85vw);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
-  }
-  .labels-open .label-pane { display: flex; }
-  .labels-open .labels-backdrop { display: block; position: absolute; z-index: 19; inset: 0; background: rgba(0, 0, 0, 0.2); }
-  .btn.labels-toggle { display: inline-flex; }
-  .query-bar { flex-direction: column; align-items: stretch; }
-}
-</style>
+<style src="./workbench.css"></style>

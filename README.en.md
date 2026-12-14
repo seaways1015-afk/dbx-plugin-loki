@@ -17,15 +17,16 @@ Loki is a plugin for [DBX](https://github.com/t8y2/dbx), the open-source databas
 
 **Browse and query**
 
-- Label browser: click a value to add `label="value"` to the query, or hover to exclude it. Below 720px it moves behind a Labels button in the query bar and opens as a drawer.
+- Select a label value to include it in LogQL, or hover to exclude it. Toggle Labels to hide the pane or drag its edge to resize. At 980px and below the pane opens as a drawer.
 - LogQL editor with highlighting and completion for label names, label values, functions and parsers; run with `Shift+Enter` or `Ctrl/Cmd+Enter`.
-- Log list: streams merged by timestamp, colored by level, with `|=` and `|~` matches highlighted. Expand a line to see all labels, add or exclude a label filter, or copy the line.
-- Preset or custom time ranges, line limit, sort direction, line wrap, UTC display and query history.
+- Summary shows the severity and message for JSON and logfmt. Plain text and unrecognized formats retain their original text. Switch to Raw for complete lines with highlighted matches.
+- Expand a row to format JSON, find and copy fields, or copy the original log line. Filtering by a field affects loaded rows only. The plus and minus buttons beside a label update LogQL and rerun the query.
+- Name and save queries in History. Open Display to toggle wrapping, labels and UTC.
 
 **Log volume and live tail**
 
-- Log volume histogram: matching lines per time bucket; click a bar to zoom in. Partial buckets at the window edges are counted exactly, so the total matches the log list when it is not truncated.
-- Live tail: polls `query_range` every 2 s (no WebSocket needed). Each poll re-reads the last 10 s and skips lines already shown, so lines that batching agents push late are not lost. Keeps up to 5000 lines.
+- The collapsible log volume chart shows counts and peaks. Select a bar to zoom in and use Zoom out to restore the preceding time window.
+- Live tail polls every two seconds with a ten-second overlap and deduplication. It retains up to 5,000 lines. Scroll away, expand a line, or pause scrolling to freeze the view while new lines arrive. Jump to latest resumes following. Stop ends polling.
 
 **Metric queries**
 
@@ -72,7 +73,7 @@ After saving, double-click the Loki connection in the sidebar to open the Loki E
 - Only Loki's read-only GET endpoints are called: `labels`, `label/<name>/values`, `query`, `query_range` and `status/buildinfo`. Nothing is written or deleted.
 - Redirects are refused. A single response is capped at 16 MiB, results sent to the UI at 4 MiB, and lines longer than 16 KiB are truncated and marked.
 - Passwords and tokens are kept in DBX password and secret fields and never appear in logs, workbench context or AI context.
-- The plugin requests only `host.storage` (UI settings and query history) and `host.ai` (Ask AI and the AI tools). It does not listen on local ports, start child processes or write local files.
+- The plugin requests only `host.storage` (UI settings, query history and favorites) and `host.ai` (Ask AI and the AI tools). It does not listen on local ports, start child processes or write local files.
 
 ## Development
 

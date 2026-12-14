@@ -13,7 +13,7 @@ const props = defineProps<{
 const emit = defineEmits<{ pick: [label: string, value: string, operator: '=' | '!=']; retry: [] }>();
 
 const filter = ref('');
-const expanded = reactive<Record<string, { loading: boolean; values: string[]; truncated: boolean; error: string; filter: string }>>({});
+const expanded = reactive<Record<string, { loading: boolean; values: string[]; truncated: boolean; error: string; filter: string }>>(Object.create(null));
 
 const visible = computed(() => {
   const q = filter.value.trim().toLowerCase();
@@ -26,11 +26,12 @@ async function toggle(label: string) {
     return;
   }
   expanded[label] = { loading: true, values: [], truncated: false, error: '', filter: '' };
+  const state = expanded[label];
   try {
     const result = await props.loadValues(label);
-    if (expanded[label]) Object.assign(expanded[label], { loading: false, values: result.values, truncated: result.truncated });
+    if (expanded[label] === state) Object.assign(state, { loading: false, values: result.values, truncated: result.truncated });
   } catch (error) {
-    if (expanded[label]) Object.assign(expanded[label], { loading: false, error: error instanceof Error ? error.message : String(error) });
+    if (expanded[label] === state) Object.assign(state, { loading: false, error: error instanceof Error ? error.message : String(error) });
   }
 }
 
@@ -90,6 +91,7 @@ defineExpose({ reset });
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   border-right: 1px solid var(--border);
   background: var(--panel);
 }
@@ -97,8 +99,8 @@ defineExpose({ reset });
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 12px 6px;
-  font-size: 11px;
+  padding: 15px 12px 12px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -134,8 +136,9 @@ defineExpose({ reset });
   padding: 4px 8px;
   border-radius: 4px;
   font-family: var(--mono);
-  font-size: 12px;
-  color: var(--label);
+  font-size: 13px;
+  color: var(--fg);
+  overflow-wrap: anywhere;
 }
 .label-name:hover, .value:hover { background: var(--hover); }
 .chevron { display: inline-block; width: 10px; transition: transform 0.12s; color: var(--muted); }
@@ -152,8 +155,9 @@ defineExpose({ reset });
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.exclude { padding: 2px 8px; color: var(--muted); visibility: hidden; }
-.value:hover .exclude { visibility: visible; }
+.exclude { padding: 2px 8px; color: var(--muted); opacity: 0; }
+.value:hover .exclude, .value:focus-within .exclude { opacity: 1; }
+@media (hover: none) { .exclude { opacity: 1; } }
 .exclude:hover { color: var(--danger); }
 .hint { padding: 6px 12px; font-size: 12px; color: var(--muted); }
 .hint.error { color: var(--danger); word-break: break-word; }

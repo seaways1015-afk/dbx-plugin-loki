@@ -41,7 +41,7 @@ type LiveEntry = { ts: string; line: string; labels: Record<string, string> };
 
 /** Identity of a log line across responses: timestamp, stream labels and text. */
 export function entryKey(entry: LiveEntry): string {
-  const labels = Object.keys(entry.labels).sort().map(key => `${key}=${entry.labels[key]}`).join(',');
+  const labels = JSON.stringify(Object.entries(entry.labels).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   return `${entry.ts}\u0000${labels}\u0000${entry.line}`;
 }
 
@@ -240,11 +240,11 @@ const levelAliases: Record<string, Level> = {
 export function detectLevel(labels: Record<string, string>, line: string): Level {
   for (const key of ['level', 'detected_level', 'severity', 'lvl', 'loglevel']) {
     const value = labels[key];
-    if (value && levelAliases[value.toLowerCase()]) return levelAliases[value.toLowerCase()];
+    if (value && Object.hasOwn(levelAliases, value.toLowerCase())) return levelAliases[value.toLowerCase()];
   }
   const head = line.slice(0, 512);
   const structured = head.match(/(?:"?(?:level|lvl|severity)"?\s*[:=]\s*"?)([a-zA-Z]+)/i);
-  if (structured && levelAliases[structured[1].toLowerCase()]) return levelAliases[structured[1].toLowerCase()];
+  if (structured && Object.hasOwn(levelAliases, structured[1].toLowerCase())) return levelAliases[structured[1].toLowerCase()];
   const word = head.match(/\b(FATAL|PANIC|CRITICAL|ERROR|ERR|WARNING|WARN|INFO|DEBUG|TRACE)\b/);
   if (word) return levelAliases[word[1].toLowerCase()] ?? 'unknown';
   return 'unknown';
@@ -252,22 +252,18 @@ export function detectLevel(labels: Record<string, string>, line: string): Level
 
 /** Labels that differ between streams; shared ones are hidden from rows. */
 export function varyingLabels(entries: { labels: Record<string, string> }[]): string[] {
-  const values = new Map<string, Set<string>>();
-  let rows = 0;
+  const values = new Map<string, { first: string; count: number; differs: boolean }>();
   for (const entry of entries) {
-    rows += 1;
     for (const [key, value] of Object.entries(entry.labels)) {
-      if (!values.has(key)) values.set(key, new Set());
-      values.get(key)!.add(value);
+      const state = values.get(key);
+      if (state) {
+        state.count++;
+        state.differs ||= value !== state.first;
+      } else values.set(key, { first: value, count: 1, differs: false });
     }
   }
-  if (rows === 0) return [];
-  const keys: string[] = [];
-  for (const [key, set] of values) {
-    const present = entries.filter(entry => key in entry.labels).length;
-    if (set.size > 1 || present !== rows) keys.push(key);
-  }
-  return keys.sort();
+  return [...values].filter(([, state]) => state.differs || state.count !== entries.length)
+    .map(([key]) => key).sort();
 }
 
 export function isMetricQuery(query: string): boolean {
@@ -294,6 +290,34 @@ export function datetimeLocalToMs(value: string): number | null {
 }
 
 export function msToDatetimeLocal(ms: number): string {
-  const date = new Date(ms);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatTimestamp(msToNs(ms), false).replace(' ', 'T');
+}
+
+export type TimeWindow = { startMs: number; endMs: number };
+
+export function presetWindow(id: string, endMs = Date.now()): TimeWindow {
+  const preset = rangePresets.find(item => item.id === id) ?? rangePresets[2];
+  return { startMs: endMs - preset.seconds * 1000, endMs };
+}
+
+export function customWindow(from: string, to: string): TimeWindow | null {
+  const startMs = datetimeLocalToMs(from);
+  const endMs = to ? datetimeLocalToMs(to) : Date.now();
+  return startMs !== null && endMs !== null && startMs < endMs ? { startMs, endMs } : null;
+}
+
+// The driver returns each tail batch in ascending order, even for a
+// newest-first view. Merge ordered runs without sorting the whole buffer.
+export function mergeTail<T extends { ts: string }>(rows: T[], fresh: T[], newestFirst: boolean, limit: number): T[] {
+  if (!fresh.length) return rows;
+  const order = newestFirst ? -1 : 1;
+  const incoming = newestFirst ? fresh.slice().sort((a, b) => compareNs(b.ts, a.ts)) : fresh;
+  let i = 0, j = 0;
+  const merged: T[] = [];
+  while (i < rows.length && j < incoming.length) {
+    if (order * compareNs(rows[i].ts, incoming[j].ts) <= 0) merged.push(rows[i++]);
+    else merged.push(incoming[j++]);
+  }
+  const all = merged.concat(rows.slice(i), incoming.slice(j));
+  return newestFirst ? all.slice(0, limit) : all.slice(-limit);
 }

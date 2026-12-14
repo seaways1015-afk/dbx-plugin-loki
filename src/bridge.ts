@@ -67,13 +67,14 @@ export async function loadState<T>(key: string): Promise<T | null> {
   }
 }
 
-export async function saveState(key: string, value: unknown): Promise<void> {
+export async function saveState(key: string, value: unknown): Promise<boolean> {
   const api = window.dbxPlugin;
-  if (!api?.capabilities?.storage || !api.storage) return;
+  if (!api?.capabilities?.storage || !api.storage) return false;
   try {
     await api.storage.set(key, value);
+    return true;
   } catch {
-    // UI state is best effort.
+    return false;
   }
 }
 
