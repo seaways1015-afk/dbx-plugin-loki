@@ -17,11 +17,19 @@ Loki is a plugin for [DBX](https://github.com/t8y2/dbx), the open-source databas
 
 **Browse and query**
 
+- In Services, search and click a service to run a fresh query over the current time range. The browser prefers `service_name` and recognizes labels such as `app`, `service` and `job`. Use the dropdown to choose a different label. You get a prompt before a service query replaces an unsent draft.
 - Select a label value to include it in LogQL, or hover to exclude it. Toggle Labels to hide the pane or drag its edge to resize. At 980px and below the pane opens as a drawer.
 - LogQL editor with highlighting and completion for label names, label values, functions and parsers; run with `Shift+Enter` or `Ctrl/Cmd+Enter`.
 - Summary shows the severity and message for JSON and logfmt. Plain text and unrecognized formats retain their original text. Switch to Raw for complete lines with highlighted matches.
 - Expand a row to format JSON, find and copy fields, or copy the original log line. Filtering by a field affects loaded rows only. The plus and minus buttons beside a label update LogQL and rerun the query.
 - Name and save queries in History. Open Display to toggle wrapping, labels and UTC.
+
+**Investigating a log entry**
+
+- Right-click an entry or expand it and select View context. The dialog fetches up to 50 lines in each direction from the original stream. It places them in chronological order and highlights the original line when uniquely identifiable.
+- Expand an entry with a `trace_id`, `traceId`, `request_id` or `requestId` and select Related logs for that ID. The search stays within the same connection and tenant and retains scope labels such as environment, cluster and namespace. It checks up to 150 candidates per direction for an exact match on both ID type and value across services.
+- Both views default to five minutes on either side of the entry. You can switch to one or 15 minutes. Going back preserves the original query, filters and scroll position. Live tail keeps collecting while scrolling is paused.
+- Services must propagate a common ID. Body searches recognize top-level JSON and logfmt fields and plain-text key-value pairs. IDs found only in labels or structured metadata use label filters. Mixed storage formats, result limits and older servers without label categories can cause missed entries.
 
 **Log volume and live tail**
 

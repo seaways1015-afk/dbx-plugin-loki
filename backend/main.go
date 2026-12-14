@@ -12,7 +12,7 @@ import (
 )
 
 const pluginID = "io.github.seaways1015-afk.loki"
-const version = "0.1.3"
+const version = "0.2.0"
 
 type request struct {
 	Connection   connection      `json:"connection"`
@@ -171,6 +171,7 @@ var operations = map[string]operation{
 		return s.labelValues(form, now)
 	},
 	"loki/query_range": func(s *session, form queryForm, now time.Time) (any, error) {
+		form.categorize = true
 		return s.queryRange(form, now)
 	},
 	"loki/query": func(s *session, form queryForm, now time.Time) (any, error) {
@@ -180,6 +181,7 @@ var operations = map[string]operation{
 		return s.histogram(form, now)
 	},
 	"loki/tail": func(s *session, form queryForm, now time.Time) (any, error) {
+		form.categorize = true
 		return s.tail(form, now)
 	},
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { serviceKeys, type Correlation, type Investigation } from '../investigation';
 import type { LogEntry } from '../bridge';
 import type { Messages } from '../i18n';
 import { describeLog, filterLogs, type FieldFilter } from '../logFields';
@@ -16,11 +17,14 @@ const props = defineProps<{
   summary: boolean;
   followEnd: boolean;
   t: Messages;
+  anchor?: LogEntry | null;
+  serviceLabel?: string;
 }>();
 const emit = defineEmits<{
   filter: [label: string, value: string, operator: '=' | '!='];
   copy: [text: string];
   pause: [];
+  inspect: [target: Investigation];
 }>();
 
 const pageSize = 300;
@@ -45,16 +49,22 @@ const columns = computed(() => {
   if (!props.summary || !props.showLabels) return [];
   const names = new Set<string>();
   for (const entry of page.value) for (const key of Object.keys(entry.labels)) names.add(key);
-  const cols: { key: string; title: string }[] = [];
+  const cols: { key: string; title: string; keys: readonly string[] }[] = [];
   for (const [aliases, title] of [
-    [['app', 'service_name', 'service', 'job'], props.t.app],
+    [[props.serviceLabel || 'app', ...serviceKeys], props.serviceLabel && !serviceKeys.includes(props.serviceLabel) ? props.serviceLabel : props.t.app],
     [['env', 'environment', 'namespace', 'cluster'], props.t.environment],
   ] as const) {
     const key = aliases.find(k => names.has(k));
-    if (key) cols.push({ key, title: key === 'namespace' || key === 'cluster' || key === 'job' ? key : title });
+    if (key && !cols.some(col => col.key === key)) cols.push({ key, keys: aliases, title: key === 'namespace' || key === 'cluster' || key === 'job' ? key : title });
   }
   return cols;
 });
+function cells(entry: LogEntry) {
+  return columns.value.map(col => {
+    const name = col.keys.find(key => entry.labels[key]) ?? col.key;
+    return { name, value: entry.labels[name] ?? '—' };
+  });
+}
 const varying = computed(() => props.summary || !props.showLabels ? [] : varyingLabels(props.entries));
 const multiDay = computed(() => {
   const first = filtered.value[0], last = filtered.value.at(-1);
@@ -87,6 +97,18 @@ function toggle(entry: LogEntry) {
   }
 }
 
+function inspect(entry: LogEntry, id?: Correlation) {
+  if (props.anchor !== undefined) return;
+  emit('pause');
+  emit('inspect', { entry, id });
+}
+
+function context(event: MouseEvent, entry: LogEntry) {
+  if (props.anchor !== undefined || event.shiftKey) return;
+  event.preventDefault();
+  inspect(entry);
+}
+
 function selectField(field: FieldFilter | null) {
   local.value = field;
   shown.value = pageSize;
@@ -117,15 +139,13 @@ defineExpose({ resetPaging });
       <span class="line">{{ t.message }}</span>
     </div>
     <button v-if="followEnd && remaining" type="button" class="more" @click="loadMore">{{ moreLabel }}</button>
-    <div v-for="row in rows" :key="row.id" class="row" :class="'level-' + row.level">
+    <div v-for="row in rows" :key="row.id" class="row" :class="['level-' + row.level, { anchor: row.entry === anchor }]">
       <div class="summary grid" role="button" tabindex="0" :aria-expanded="expanded.has(row.entry)"
-        @click="toggle(row.entry)" @keydown.enter.prevent="toggle(row.entry)" @keydown.space.prevent="toggle(row.entry)">
+        @contextmenu="context($event, row.entry)" @click="toggle(row.entry)" @keydown.enter.prevent="toggle(row.entry)" @keydown.space.prevent="toggle(row.entry)">
         <Icon :name="expanded.has(row.entry) ? 'down' : 'right'" />
         <span class="time" :title="row.time">{{ summary ? row.time.slice(multiDay ? 5 : 11) : row.time }}</span>
         <span v-if="summary" class="level"><b>{{ row.level === 'unknown' ? '—' : row.level.toUpperCase() }}</b></span>
-        <span v-for="col in columns" :key="col.key" class="col" :title="col.key + '=' + (row.entry.labels[col.key] ?? '—')">
-          {{ row.entry.labels[col.key] ?? '—' }}
-        </span>
+        <span v-for="(cell, i) in cells(row.entry)" :key="i" class="col" :title="cell.name + '=' + cell.value">{{ cell.value }}</span>
         <span v-if="varying.length" class="chips">
           <template v-for="key in varying" :key="key">
             <span v-if="key in row.entry.labels" class="chip" :title="key + '=' + row.entry.labels[key]">{{ row.entry.labels[key] }}</span>
@@ -133,7 +153,8 @@ defineExpose({ resetPaging });
         </span>
         <span class="line"><span v-if="row.hidden" class="hit" :title="t.hidden">● </span><template v-for="(segment, index) in row.segments" :key="index"><mark v-if="segment.match">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template><span v-if="row.entry.truncated">…</span></span>
       </div>
-      <LogDetails v-if="expanded.has(row.entry)" :entry="row.entry" :t="t" @field="selectField" @copy="emit('copy', $event)"
+      <LogDetails v-if="expanded.has(row.entry)" :entry="row.entry" :t="t" :read-only="anchor !== undefined"
+        @inspect="inspect(row.entry, $event)" @field="selectField" @copy="emit('copy', $event)"
         @filter="(key, value, op) => emit('filter', key, value, op)" />
     </div>
     <button v-if="!followEnd && remaining" type="button" class="more" @click="loadMore">{{ moreLabel }}</button>
@@ -152,6 +173,7 @@ defineExpose({ resetPaging });
 .grid > :first-child { flex: 0 0 14px; color: var(--muted); margin-top: 2px; }
 .cols { position: sticky; top: 0; z-index: 1; align-items: center; font: 12px var(--sans); color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--border); }
 .summary { cursor: pointer; }
+.row.anchor { background: color-mix(in srgb, var(--accent) 11%, var(--bg)); box-shadow: inset 3px 0 var(--accent); }
 .summary:hover, .summary[aria-expanded=true] { background: var(--hover); }
 .summary:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .time { flex: none; color: var(--muted); white-space: nowrap; }

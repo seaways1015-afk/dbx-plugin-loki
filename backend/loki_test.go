@@ -374,3 +374,46 @@ func TestParseLookback(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkbenchSeparatesStreamAndLineLabels(t *testing.T) {
+	f := newFakeLoki(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/loki/api/v1/query_range" {
+			defaultHandler(w, r)
+			return
+		}
+		if r.Header.Get("X-Loki-Response-Encoding-Flags") != "categorize-labels" {
+			t.Error("missing label categories")
+		}
+		success(w, map[string]any{
+			"resultType": "streams", "encodingFlags": []string{"categorize-labels"},
+			"result": []any{map[string]any{
+				"stream": map[string]string{"app": "api"},
+				"values": [][]any{
+					{"1799999998000000000", "first", map[string]any{
+						"parsed":             map[string]string{"level": "error", "app": "ignore"},
+						"structuredMetadata": map[string]string{"trace_id": "t-01"},
+					}},
+					{"1799999999000000000", "second"},
+				},
+			}},
+		})
+	})
+	p := openPlugin(t, f, f.connection())
+	for _, method := range []string{"loki/query_range", "loki/tail"} {
+		raw, err := p.handle(method, request{ConnectionID: "c1", Form: queryForm{Query: `{app="api"} | json`, Direction: "forward"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := raw.(*logsResult).Entries
+		if len(rows) != 2 || rows[0].Labels["app"] != "api" || rows[0].Labels["trace_id"] != "t-01" {
+			t.Fatalf("lost categories: %+v", rows)
+		}
+		if keys := rows[0].ExtraLabels; keys == nil || strings.Join(keys.Parsed, ",") != "level" || strings.Join(keys.Metadata, ",") != "trace_id" {
+			t.Fatalf("incorrect field sources: %+v", keys)
+		}
+		keys := rows[1].ExtraLabels
+		if len(rows[1].Labels) != 1 || keys == nil || len(keys.Parsed)+len(keys.Metadata) != 0 {
+			t.Fatalf("labels leaked across entries: %+v", rows[1])
+		}
+	}
+}

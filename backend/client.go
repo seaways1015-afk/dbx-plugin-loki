@@ -177,7 +177,7 @@ func (s *session) close() {
 // get performs a GET against the Loki HTTP API and returns the raw body.
 // Loki reports query errors as plain text with a 4xx status, so the body is
 // surfaced in the error to show LogQL parse errors to the user.
-func (s *session) get(path string, values url.Values) ([]byte, error) {
+func (s *session) get(path string, values url.Values, flags ...string) ([]byte, error) {
 	u := s.base + path
 	if len(values) > 0 {
 		u += "?" + values.Encode()
@@ -196,6 +196,9 @@ func (s *session) get(path string, values url.Values) ([]byte, error) {
 		req.Header.Set("X-Scope-OrgID", s.tenant)
 	}
 	req.Header.Set("Accept", "application/json")
+	if len(flags) != 0 {
+		req.Header.Set("X-Loki-Response-Encoding-Flags", strings.Join(flags, ","))
+	}
 	res, err := s.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("Loki request failed: %w", err)
@@ -244,8 +247,8 @@ func httpError(status int, body []byte) error {
 }
 
 // getData unwraps Loki's {"status":"success","data":...} envelope.
-func (s *session) getData(path string, values url.Values, target any) error {
-	body, err := s.get(path, values)
+func (s *session) getData(path string, values url.Values, target any, flags ...string) error {
+	body, err := s.get(path, values, flags...)
 	if err != nil {
 		return err
 	}

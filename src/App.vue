@@ -14,6 +14,8 @@ import VolumeHistogram from './components/VolumeHistogram.vue';
 import Icon from './components/Icon.vue';
 import QueryLibrary from './components/QueryLibrary.vue';
 import { savedQueries, type NamedQuery } from './logFields';
+import { serviceKey, serviceQuery, type Investigation } from './investigation';
+import InvestigationPanel from './components/InvestigationPanel.vue';
 import { useLiveTail } from './useLiveTail';
 
 type Settings = {
@@ -42,6 +44,9 @@ const customTo = ref('');
 const zoomHistory = ref<{ range: string; window: TimeWindow }[]>([]);
 const results = ref<HTMLElement>();
 const labels = ref<string[]>([]);
+const preferredService = ref('');
+const service = computed(() => serviceKey(labels.value, preferredService.value));
+const investigation = shallowRef<Investigation | null>(null);
 
 const compactPane = window.matchMedia('(max-width: 980px)');
 const compact = ref(compactPane.matches);
@@ -290,6 +295,14 @@ function startLive() {
   followLatest();
 }
 
+function openService(value: string) {
+  const next = serviceQuery(service.value, value);
+  if (!next) return;
+  query.value = next;
+  drawer.value = false;
+  void run();
+}
+
 function pickLabel(label: string, value: string, operator: '=' | '!=') {
   query.value = addLabelMatcher(query.value, label, value, operator);
   drawer.value = false;
@@ -407,6 +420,8 @@ function changeConnection(next: string) {
   ++runToken;
   ++labelsToken;
   stopLive();
+  investigation.value = null;
+  preferredService.value = '';
   connectionId.value = next;
   zoomHistory.value = [];
   tailResult.value = false;
@@ -498,6 +513,12 @@ onBeforeUnmount(() => {
         ref="labelBrowser" v-show="labelsOpen"
         class="label-pane"
         :labels="labels"
+        :active="labelsOpen"
+        :service-key="service"
+        :current="ranQuery"
+        :draft="query.trim() === ranQuery ? '' : query.trim()"
+        @change-key="preferredService = $event"
+        @service="openService"
         :loading="labelsLoading"
         :error="labelsError"
         :truncated="labelsTruncated"
@@ -610,10 +631,14 @@ onBeforeUnmount(() => {
           <MetricView v-else-if="result && isMetric" :result="result" :utc="settings.utc" :t="t" />
           <div v-else-if="result && !entries.length && !live" class="hint pad">{{ t.noResults }}</div>
           <LogList v-else-if="result" ref="logList" :entries="displayed" :terms="terms" :wrap="settings.wrap"
-            :summary="settings.summary" :show-labels="settings.showLabels" :utc="settings.utc" :t="t"
-            :follow-end="tailResult && !newestFirst" @pause="pause" @filter="applyFilterAndRun" @copy="copy" />
+            :summary="settings.summary" :service-label="preferredService" :show-labels="settings.showLabels" :utc="settings.utc" :t="t"
+            :follow-end="tailResult && !newestFirst" @pause="pause" @inspect="investigation = $event"
+            @filter="applyFilterAndRun" @copy="copy" />
         </div>
       </main>
+      <InvestigationPanel v-if="investigation" :target="investigation" :connection="connectionId"
+        :indexed="labels" :preferred="service" :utc="settings.utc" :t="t"
+        @close="investigation = null" @copy="copy" :notice="notice" />
     </div>
   </div>
 </template>

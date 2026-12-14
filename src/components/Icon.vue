@@ -15,6 +15,8 @@ const paths = {
   pause: 'M8 5v14M16 5v14',
   stop: 'M5 5h14v14H5z',
   back: 'M9 5l-6 6 6 6M3 11h12a5 5 0 1 1 0 10h-3',
+  context: 'M5 4h14M5 20h14M3 9h18v6H3z',
+  trace: 'M6 8v8m3-10h6m3 3v6M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z',
   filter: 'M3 5h18l-7 8v6l-4 2v-8Z',
 };
 defineProps<{ name: keyof typeof paths }>();

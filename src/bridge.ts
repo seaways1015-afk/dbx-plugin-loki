@@ -25,7 +25,7 @@ declare global {
   }
 }
 
-export type LogEntry = { ts: string; line: string; labels: Record<string, string>; stream: number; truncated?: boolean };
+export type LogEntry = { ts: string; line: string; labels: Record<string, string>; stream: number; extraLabels?: { metadata?: string[]; parsed?: string[] }; truncated?: boolean };
 export type SamplePoint = { t: number; v: string };
 export type MetricSerie = { labels: Record<string, string>; points: SamplePoint[] };
 export type QueryResult = {

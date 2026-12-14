@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,15 +34,16 @@ var labelNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 // from MCP tool arguments. Times are Unix nanoseconds encoded as strings so
 // that JavaScript can carry them without precision loss.
 type queryForm struct {
-	Query     string `json:"query"`
-	Label     string `json:"label"`
-	Start     string `json:"start"`
-	End       string `json:"end"`
-	Time      string `json:"time"`
-	Since     string `json:"since"`
-	Limit     int    `json:"limit"`
-	Direction string `json:"direction"`
-	Step      int    `json:"step"`
+	categorize bool   // Workbench only. Keep the MCP response unchanged.
+	Query      string `json:"query"`
+	Label      string `json:"label"`
+	Start      string `json:"start"`
+	End        string `json:"end"`
+	Time       string `json:"time"`
+	Since      string `json:"since"`
+	Limit      int    `json:"limit"`
+	Direction  string `json:"direction"`
+	Step       int    `json:"step"`
 }
 
 type timeRange struct {
@@ -49,12 +51,20 @@ type timeRange struct {
 	end   int64
 }
 
+type lineLabels struct {
+	Parsed   []string `json:"parsed,omitempty"`
+	Metadata []string `json:"metadata,omitempty"`
+}
+
 type logEntry struct {
-	Timestamp string            `json:"ts"`
-	Line      string            `json:"line"`
-	Labels    map[string]string `json:"labels"`
-	StreamID  int               `json:"stream"`
-	Truncated bool              `json:"truncated,omitempty"`
+	// Nil denotes a legacy response without label categories. An empty object
+	// means Loki confirmed that every label belongs to the original stream.
+	ExtraLabels *lineLabels       `json:"extraLabels,omitempty"`
+	Timestamp   string            `json:"ts"`
+	Line        string            `json:"line"`
+	Labels      map[string]string `json:"labels"`
+	StreamID    int               `json:"stream"`
+	Truncated   bool              `json:"truncated,omitempty"`
 }
 
 type logsResult struct {
@@ -281,9 +291,10 @@ func (s *session) labelValues(form queryForm, now time.Time) (*labelValuesResult
 }
 
 type rawQueryData struct {
-	ResultType string          `json:"resultType"`
-	Result     json.RawMessage `json:"result"`
-	Stats      struct {
+	EncodingFlags []string        `json:"encodingFlags"`
+	ResultType    string          `json:"resultType"`
+	Result        json.RawMessage `json:"result"`
+	Stats         struct {
 		Summary struct {
 			TotalBytesProcessed int64   `json:"totalBytesProcessed"`
 			ExecTime            float64 `json:"execTime"`
@@ -324,7 +335,11 @@ func (s *session) queryRange(form queryForm, now time.Time) (*logsResult, error)
 		values.Set("step", strconv.Itoa(form.Step)+"s")
 	}
 	var data rawQueryData
-	if err := s.getData("/loki/api/v1/query_range", values, &data); err != nil {
+	var flags []string
+	if form.categorize {
+		flags = []string{"categorize-labels"}
+	}
+	if err := s.getData("/loki/api/v1/query_range", values, &data, flags...); err != nil {
 		return nil, err
 	}
 	return boundedQueryData(data, direction)
@@ -378,6 +393,41 @@ func boundedQueryData(data rawQueryData, direction string) (*logsResult, error) 
 	return result, nil
 }
 
+// Preserve the existing flat labels for display and live deduplication, but
+// never use parsed fields or per-line metadata as stream selectors.
+func (e *logEntry) attachLabels(tail []json.RawMessage) error {
+	e.ExtraLabels = &lineLabels{}
+	if len(tail) == 0 {
+		return nil
+	}
+	var extra struct {
+		Metadata map[string]string `json:"structuredMetadata"`
+		Parsed   map[string]string `json:"parsed"`
+	}
+	if err := json.Unmarshal(tail[0], &extra); err != nil {
+		return errors.New("Loki returned malformed label categories")
+	}
+	labels := make(map[string]string, len(e.Labels)+len(extra.Metadata)+len(extra.Parsed))
+	for k, v := range e.Labels {
+		labels[k] = v
+	}
+	merge := func(group map[string]string) []string {
+		var keys []string
+		for k, v := range group {
+			if _, exists := labels[k]; !exists {
+				labels[k] = v
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		return keys
+	}
+	e.ExtraLabels.Metadata = merge(extra.Metadata)
+	e.ExtraLabels.Parsed = merge(extra.Parsed)
+	e.Labels = labels
+	return nil
+}
+
 func normalizeQueryData(data rawQueryData, direction string) (*logsResult, error) {
 	result := &logsResult{ResultType: data.ResultType}
 	result.Stats.BytesProcessed = data.Stats.Summary.TotalBytesProcessed
@@ -391,6 +441,7 @@ func normalizeQueryData(data rawQueryData, direction string) (*logsResult, error
 		if err := json.Unmarshal(data.Result, &streams); err != nil {
 			return nil, errors.New("Loki returned malformed streams")
 		}
+		categorized := slices.Contains(data.EncodingFlags, "categorize-labels")
 		result.Stats.Streams = len(streams)
 		for index, stream := range streams {
 			for _, value := range stream.Values {
@@ -402,6 +453,11 @@ func normalizeQueryData(data rawQueryData, direction string) (*logsResult, error
 					continue
 				}
 				entry := logEntry{Timestamp: ts, Line: line, Labels: stream.Stream, StreamID: index}
+				if categorized {
+					if err := entry.attachLabels(value[2:]); err != nil {
+						return nil, err
+					}
+				}
 				if len(entry.Line) > maxLineBytes {
 					entry.Line, entry.Truncated = truncateUTF8(entry.Line, maxLineBytes), true
 				}
