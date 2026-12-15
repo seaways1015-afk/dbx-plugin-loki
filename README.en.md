@@ -6,6 +6,12 @@ Loki is a plugin for [DBX](https://github.com/t8y2/dbx), the open-source databas
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+## Follow a request from an error log
+
+Select `orders` and expand the inventory reservation timeout. Inspect [nearby entries in the same stream](docs/screenshots/context.png), then select the [trace ID](docs/screenshots/trace.png) to see events from the gateway, orders, inventory and billing services in time order. This example uses synthetic order data.
+
+![Expanded order service error with context and related log actions](docs/screenshots/entry.png)
+
 ## Features
 
 **Connection**

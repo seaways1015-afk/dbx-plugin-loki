@@ -6,6 +6,12 @@ Loki 是 [DBX](https://github.com/t8y2/dbx)（开源数据库工作台）的插�
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+## 从一条错误日志追踪请求
+
+在服务列表里选择 `orders`，展开库存预留超时的日志。先[查看同一日志流的前后记录](docs/screenshots/context.png)，再点击 [Trace ID](docs/screenshots/trace.png)，就能按时间查看网关、订单、库存和计费服务的关联日志。下图使用模拟订单数据。
+
+![展开订单服务的错误日志，查看上下文和关联日志入口](docs/screenshots/entry.png)
+
 ## 功能
 
 **连接**
