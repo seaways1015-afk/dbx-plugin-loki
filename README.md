@@ -55,7 +55,7 @@ Loki 是 [DBX](https://github.com/t8y2/dbx)（开源数据库工作台）的插�
 
 ## 环境要求
 
-- DBX 0.6.43 或更高版本。
+- DBX 0.6.65 或更高版本。
 - 可通过 HTTP API 访问的 Grafana Loki，或兼容 Loki API 的网关。已在 Loki 3.5.0 上验证。
 - 发布产物覆盖 5 个平台：macOS（Apple Silicon / Intel）、Windows x64、Linux（x64 / arm64）。
 

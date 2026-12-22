@@ -55,7 +55,7 @@ The UI is available in English and Chinese and follows the DBX light or dark the
 
 ## Requirements
 
-- DBX 0.6.43 or later.
+- DBX 0.6.65 or later.
 - Grafana Loki, or a gateway serving the Loki HTTP API. Verified with Loki 3.5.0.
 - Release builds cover 5 targets: macOS (Apple Silicon / Intel), Windows x64 and Linux (x64 / arm64).
 
