@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -161,6 +163,75 @@ func TestContextPathPrefix(t *testing.T) {
 	openPlugin(t, f, c)
 	if !strings.HasPrefix(f.last().URL.Path, "/gateway/loki/api/v1/") {
 		t.Fatalf("path = %s", f.last().URL.Path)
+	}
+}
+
+func TestHostHeaderOmitsDefaultPort(t *testing.T) {
+	for _, tc := range []struct {
+		scheme, host string
+		port         int
+		want         string
+	}{
+		{"http", "loki.example.com", 80, "loki.example.com"},
+		{"https", "loki.example.com", 443, "loki.example.com"},
+		{"http", "loki.example.com", 443, "loki.example.com:443"},
+		{"https", "loki.example.com", 80, "loki.example.com:80"},
+		{"http", "loki.example.com", 3100, "loki.example.com:3100"},
+		{"http", "2001:db8::1", 80, "[2001:db8::1]"},
+		{"http", "2001:db8::1", 3100, "[2001:db8::1]:3100"},
+	} {
+		got := ""
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Host
+			success(w, []string{})
+		})
+		var server *httptest.Server
+		if tc.scheme == "https" {
+			server = httptest.NewTLSServer(handler)
+		} else {
+			server = httptest.NewServer(handler)
+		}
+		t.Cleanup(server.Close)
+
+		// A tunnel sends the request to the test server whatever the host is.
+		address := server.Listener.Addr().(*net.TCPAddr)
+		s, err := newSession(connection{
+			Host: tc.host, Port: tc.port,
+			Config:          config{Scheme: tc.scheme, InsecureSkipVerify: true},
+			TransportLayers: []transportLayer{{Type: "ssh"}},
+		}, runtimeEndpoint{Host: address.IP.String(), Port: address.Port})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.get("/loki/api/v1/labels", nil); err != nil {
+			t.Fatalf("%s %s:%d: %v", tc.scheme, tc.host, tc.port, err)
+		}
+		s.close()
+		if got != tc.want {
+			t.Errorf("%s %s:%d sent Host %q, want %q", tc.scheme, tc.host, tc.port, got, tc.want)
+		}
+	}
+}
+
+// Without a tunnel the client still dials the default port it leaves out.
+func TestDefaultPortIsStillDialed(t *testing.T) {
+	for scheme, want := range map[string]string{"http": "loki.example.com:80", "https": "loki.example.com:443"} {
+		port := map[string]int{"http": 80, "https": 443}[scheme]
+		s, err := newSession(connection{Host: "loki.example.com", Port: port, Config: config{Scheme: scheme}}, runtimeEndpoint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		s.transport.DialContext = func(_ context.Context, _, address string) (net.Conn, error) {
+			got = address
+			return nil, errors.New("not dialed in tests")
+		}
+		if _, err := s.get("/", nil); err == nil {
+			t.Fatal("expected the dial error")
+		}
+		if got != want {
+			t.Errorf("%s dialed %q, want %q", scheme, got, want)
+		}
 	}
 }
 
