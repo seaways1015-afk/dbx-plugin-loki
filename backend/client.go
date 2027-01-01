@@ -122,7 +122,7 @@ func newSession(c connection, runtime runtimeEndpoint) (*session, error) {
 		return nil, errors.New("unsupported auth mode")
 	}
 
-	s.base = (&url.URL{Scheme: scheme, Host: net.JoinHostPort(host, strconv.Itoa(c.Port)), Path: strings.TrimRight(path, "/")}).String()
+	s.base = (&url.URL{Scheme: scheme, Host: urlHost(scheme, host, c.Port), Path: strings.TrimRight(path, "/")}).String()
 	s.transport = &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: truthy(c.Config.InsecureSkipVerify), ServerName: host},
@@ -155,6 +155,18 @@ func newSession(c connection, runtime runtimeEndpoint) (*session, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return s, nil
+}
+
+// urlHost joins host and port, leaving out the scheme's default port. Go sends
+// this value as the Host header, and some ingresses answer 404 to host:443.
+func urlHost(scheme, host string, port int) string {
+	if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func truthy(value any) bool {
